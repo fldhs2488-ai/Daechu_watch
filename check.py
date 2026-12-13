@@ -58,17 +58,26 @@ def main() -> int:
         )
         page = context.new_page()
         page.goto(PLACE_URL, wait_until="domcontentloaded", timeout=30000)
-        page.wait_for_timeout(4000)
 
-        entry_frame = None
-        for frame in page.frames:
-            if "pcmap.place.naver.com" in frame.url:
-                entry_frame = frame
-                break
+        try:
+            page.wait_for_selector("iframe#entryIframe", timeout=15000)
+            page.wait_for_timeout(2000)
+        except Exception:
+            pass
+
+        entry_frame = page.frame(name="entryIframe")
+        if entry_frame is None:
+            for frame in page.frames:
+                if "place.naver.com" in frame.url:
+                    entry_frame = frame
+                    break
 
         if entry_frame is None:
-            print("장소 상세 iframe을 찾지 못했습니다.")
+            frame_urls = [f.url for f in page.frames]
+            print("장소 상세 iframe을 찾지 못했습니다. title=", page.title(), "frames=", frame_urls)
             browser.close()
+            if test_notify:
+                send_telegram(f"⚠️ 테스트 실패: iframe 미탐지 (title: {page.title()})")
             return 0
 
         reserve_btn = entry_frame.get_by_role("button", name="예약", exact=True)
