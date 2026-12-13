@@ -2,7 +2,7 @@ name: 대추밭백한의원 취소표 감시
 
 on:
   schedule:
-    - cron: "*/10 * * * *"
+    - cron: "*/5 * * * *"
   workflow_dispatch:
     inputs:
       test_notify:
