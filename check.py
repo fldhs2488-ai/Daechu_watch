@@ -644,11 +644,14 @@ def main() -> int:
         injected = inject_naver_cookies(context)
 
         login_state = check_login_state(context)
+        logged_in = login_state.startswith("로그인됨")
         print(f"[로그인 상태] 네이버 세션: {login_state}")
-        if not login_state.startswith("로그인됨"):
+        if not logged_in:
             report_login_needed("로그인 상태 확인", login_state, test_notify, injected)
-            browser.close()
-            return 0
+            print(
+                "[로그인 필요] 비로그인 상태로 계속 진행합니다. 장소 페이지에 예약창이 열려 있는지만 확인하고, "
+                "예약 달력은 읽을 수 없으므로 '전체 마감'으로 단정하지 않습니다."
+            )
 
         page = context.new_page()
         page.goto(PLACE_URL, wait_until="domcontentloaded", timeout=30000)
@@ -689,7 +692,13 @@ def main() -> int:
             return 0
 
         if count_element(page, reserve_button_locator, "예약 버튼 확인", wait_ms=RESERVE_WAIT_MS) == 0:
-            print("예약 버튼 없음 (전체 마감)")
+            if logged_in:
+                print("예약 버튼 없음 (전체 마감)")
+            else:
+                print(
+                    "[로그인 필요] 예약 버튼도 없고 네이버 세션도 비로그인 상태입니다. "
+                    "예약창이 열린 것인지 마감인지 이번 실행으로는 판정하지 않습니다."
+                )
             log_page_state(page, context)
             login_url = find_login_redirect(context)
             if login_url:
@@ -713,7 +722,10 @@ def main() -> int:
             return 0
 
         if count_element(page, reserve_link_locator, "예약하기 링크 확인") == 0:
-            print("예약하기 링크 없음 (전체 마감)")
+            if logged_in:
+                print("예약하기 링크 없음 (전체 마감)")
+            else:
+                print("예약하기 링크 없음 (비로그인 상태여서 마감으로 단정하지 않음)")
             log_page_state(page, context)
             browser.close()
             if test_notify:
