@@ -280,7 +280,26 @@ def press_next_month(page, retries: int = FRAME_RETRIES, wait_ms: int = ELEMENT_
 
 # ---------------------------------------------------------------------------
 
-def main() -> int:
+def log_page_state(page) -> None:
+    """예약 요소를 찾지 못했을 때 원인을 로그로 남긴다(진단용, 동작에는 영향 없음)."""
+    try:
+        frame = wait_entry_frame(page, timeout_ms=5000)
+        if frame is None:
+            print("[진단] entryIframe 없음. title=", page.title())
+            return
+        buttons = frame.locator("button")
+        count = buttons.count()
+        labels = []
+        for i in range(min(count, 15)):
+            btn = buttons.nth(i)
+            label = (btn.get_attribute("aria-label") or btn.inner_text() or "").strip()
+            labels.append(" ".join(label.split()) or "(라벨없음)")
+        print(f"[진단] url={frame.url} title={page.title()} buttons={count} labels={labels}")
+    except PlaywrightError as exc:
+        print("[진단] 페이지 상태를 읽지 못했습니다:", short_error(exc))
+
+
+# ---------------------------------------------------------------------------
     test_notify = os.environ.get("TEST_NOTIFY", "").lower() == "true"
 
     with sync_playwright() as p:
@@ -315,6 +334,7 @@ def main() -> int:
 
         if count_element(page, reserve_button_locator, "예약 버튼 확인") == 0:
             print("예약 버튼 없음 (전체 마감)")
+            log_page_state(page)
             browser.close()
             if test_notify:
                 send_telegram("🧪 GitHub Actions 감시 테스트: 현재 예약 버튼 없음 (정상 동작 확인)")
@@ -327,6 +347,7 @@ def main() -> int:
 
         if count_element(page, reserve_link_locator, "예약하기 링크 확인") == 0:
             print("예약하기 링크 없음 (전체 마감)")
+            log_page_state(page)
             browser.close()
             if test_notify:
                 send_telegram("🧪 GitHub Actions 감시 테스트: 예약하기 링크 없음 (정상 동작 확인)")
