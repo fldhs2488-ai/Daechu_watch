@@ -88,6 +88,36 @@ def inject_naver_cookies(context) -> int:
     return len(cookies)
 
 
+def check_login_state(context) -> str:
+    """주입한 쿠키가 실제로 통하는지 네이버 로그인 페이지로 확인한다.
+    반환: '로그인됨(...)' / '비로그인(...)' / '판단 보류'
+    쿠키 값은 읽지도 출력하지도 않고, 로그인 페이지가 로그인 폼을 보여 주는지만 본다."""
+    probe = None
+    try:
+        probe = context.new_page()
+        probe.goto("https://nid.naver.com/nidlogin.login", wait_until="domcontentloaded", timeout=25000)
+        probe.wait_for_timeout(1500)
+        url = probe.url or ""
+        has_password = False
+        try:
+            has_password = probe.locator("input[type=password]").count() > 0
+        except PlaywrightError:
+            pass
+        if "nidlogin.login" in url and has_password:
+            return "비로그인(로그인 폼 표시)"
+        if "nidlogin" not in url:
+            return f"로그인됨(→ {host_path(url)})"
+        return "판단 보류"
+    except PlaywrightError as exc:
+        return f"확인 실패({short_error(exc)})"
+    finally:
+        if probe is not None:
+            try:
+                probe.close()
+            except PlaywrightError:
+                pass
+
+
 def host_path(url: str) -> str:
     """로그에 남길 주소(호스트+경로). 쿼리스트링은 토큰이 섞일 수 있어 버린다."""
     if not url:
@@ -610,6 +640,13 @@ def main() -> int:
         )
         # 브라우저 context 생성 직후 네이버 로그인 쿠키를 주입한다.
         injected = inject_naver_cookies(context)
+
+        login_state = check_login_state(context)
+        print(f"[로그인 상태] 네이버 세션: {login_state}")
+        if not login_state.startswith("로그인됨"):
+            report_login_needed("로그인 상태 확인", login_state, test_notify, injected)
+            browser.close()
+            return 0
 
         page = context.new_page()
         page.goto(PLACE_URL, wait_until="domcontentloaded", timeout=30000)
