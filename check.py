@@ -12,6 +12,20 @@ from playwright.sync_api import sync_playwright
 
 PLACE_URL = "https://map.naver.com/p/entry/place/13258169"
 
+# 빠른 감시 모드는 지도(map.naver.com)를 거치지 않고 장소 상세 페이지로 바로 들어간다.
+# 지도 전체를 불러오면 entryIframe이 다시 붙기를 기다려야 해서 확인 한 번에 10초 넘게 걸린다.
+PLACE_ID = "13258169"
+PLACE_HOME_URL = "https://pcmap.place.naver.com/hospital/13258169/home"
+PLACE_MOBILE_HOME_URL = "https://m.place.naver.com/hospital/13258169/home"
+BOOKING_CALENDAR_URL = "https://m.booking.naver.com/booking/13/bizes/1359557/items/6566444"
+
+# 알림 메시지에 함께 넣는 진입 링크. 사용자가 알림을 받자마자 달력으로 바로 들어가고,
+# 막히면 모바일 홈으로 백업 진입할 수 있게 두 개를 같이 남긴다.
+BOOKING_LINKS = (
+    f"달력 직행: {BOOKING_CALENDAR_URL}\n"
+    f"모바일 홈: {PLACE_MOBILE_HOME_URL}"
+)
+
 # 네이버 예약 달력은 로그인 상태에서만 열린다. GitHub Actions Secrets의
 # NAVER_NID_AUT / NAVER_NID_SES 값을 .naver.com 쿠키(NID_AUT / NID_SES)로 주입한다.
 # 쿠키 값은 어떤 경우에도 출력/로그/커밋에 남기지 않는다.
@@ -30,6 +44,11 @@ PAGE_READY_TIMEOUT_MS = 25000
 RESERVE_WAIT_MS = 20000
 ENTER_TIMEOUT_MS = 10000
 CALENDAR_WAIT_MS = 20000
+
+# 빠른 감시 모드(기본): 로그인 확인·달력 클릭 없이 장소 상세 페이지의 예약 신호만 본다.
+FAST_GOTO_TIMEOUT_MS = 20000
+FAST_DECISION_TIMEOUT_MS = 10000
+FAST_POLL_MS = 100
 
 # ---------------------------------------------------------------------------
 # 중복 알림 방지: 예약창 열림/닫힘 상태 유지
@@ -141,6 +160,199 @@ def finish_watch_run(state: dict, is_open, reason: str, open_message: str = "",
 
     save_watch_state(is_open)
     return 0
+
+
+# ---------------------------------------------------------------------------
+# 빠른 감시 모드 (기본)
+# ---------------------------------------------------------------------------
+# 비로그인 감시에서는 '예약 버튼이 화면에 보이는가'만 알면 된다. 그래서
+#   - 지도(map.naver.com) 대신 장소 상세 페이지(pcmap)로 바로 들어가고,
+#   - 네이버 로그인 페이지를 따로 열어 세션을 확인하지 않고(ENABLE_CALENDAR_LOGIN_CHECK=true일 때만),
+#   - 예약 신호가 보이면 클릭·대기 없이 그 자리에서 열림으로 판정한다.
+# 예약 신호가 없을 때 '마감'으로 단정해도 되는 근거는 페이지에 서버가 실어 보낸 장소 상세
+# 데이터(naverBooking)다. bookingBusinessId / naverBookingUrl이 둘 다 null이면 예약 채널이
+# 닫힌 상태(예약 버튼 없음)이고, 값이 있으면 예약 버튼이 붙는다. 이 데이터가 아예 없으면
+# (로딩 실패·에러 화면·차단) 마감으로 단정하지 않고 판정을 보류한다.
+HEAVY_RESOURCE_TYPES = ("image", "media", "font")
+
+# 한 번의 evaluate로 '예약 신호'와 '장소 상세 데이터'를 같이 읽는다(왕복 최소화).
+FAST_PLACE_PROBE_JS = r"""
+() => {
+  const visible = el => !!(el.offsetWidth || el.offsetHeight);
+  let reserve = false;
+  let where = '';
+  for (const el of document.querySelectorAll('a, button, [role="button"]')) {
+    if (!visible(el)) continue;
+    const text = (el.innerText || '').trim().replace(/\s+/g, '');
+    const href = el.getAttribute('href') || '';
+    if (text === '예약' || text === '예약하기' || text === '네이버예약') { reserve = true; where = '예약 버튼'; break; }
+    if (href.includes('booking.naver.com')) { reserve = true; where = '예약 링크'; break; }
+    if (/\/hospital\/\d+\/booking(?:$|\?)/.test(href)) { reserve = true; where = '예약 탭'; break; }
+  }
+
+  let booking = null;
+  const html = document.documentElement.innerHTML;
+  const idx = html.indexOf('"naverBooking":{');
+  if (idx >= 0) {
+    const chunk = html.slice(idx, idx + 800);
+    const id = chunk.match(/"bookingBusinessId":(null|"[^"]*")/);
+    const url = chunk.match(/"naverBookingUrl":(null|"[^"]*")/);
+    booking = {
+      hasId: !!(id && id[1] !== 'null'),
+      hasUrl: !!(url && url[1] !== 'null'),
+    };
+  }
+
+  return {
+    reserve: reserve,
+    where: where,
+    booking: booking,
+    title: document.title || '',
+    url: location.href,
+    textLen: document.body ? (document.body.innerText || '').length : 0,
+  };
+}
+"""
+
+
+def block_heavy_resources(context) -> None:
+    """이미지·미디어·폰트 요청을 끊어 페이지 로딩을 앞당긴다.
+    CSS/스크립트/XHR은 그대로 두어 예약 버튼이 정상적으로 그려지게 한다."""
+
+    def handler(route):
+        try:
+            if route.request.resource_type in HEAVY_RESOURCE_TYPES:
+                route.abort()
+            else:
+                route.continue_()
+        except PlaywrightError:
+            pass
+
+    context.route("**/*", handler)
+    print("[속도] 이미지·미디어·폰트 요청을 차단했습니다(CSS/스크립트/XHR은 유지).")
+
+
+def run_fast_watch(browser, context, state: dict, test_notify: bool) -> int:
+    """빠른 감시 모드: 장소 상세 페이지의 예약 신호만 보고 즉시 판정한다."""
+    print("[모드] 빠른 감시: 로그인 확인·달력 클릭 없이 예약 신호만 확인합니다.")
+    page = context.new_page()
+    started = time.monotonic()
+
+    def elapsed() -> float:
+        return time.monotonic() - started
+
+    try:
+        response = page.goto(
+            PLACE_HOME_URL, wait_until="domcontentloaded", timeout=FAST_GOTO_TIMEOUT_MS
+        )
+    except PlaywrightError as exc:
+        print(f"[실패] 장소 상세 페이지를 열지 못했습니다: {short_error(exc)}")
+        browser.close()
+        return finish_watch_run(
+            state, None, "장소 상세 페이지 로딩 실패",
+            test_message=f"⚠️ 테스트 실패: 장소 상세 페이지 로딩 실패 ({short_error(exc)})",
+            test_notify=test_notify,
+        )
+
+    status = response.status if response is not None else None
+    print(f"[속도] 장소 상세 페이지 응답: HTTP {status} / 도달 {elapsed():.2f}초")
+
+    try:
+        current_url = page.url or ""
+    except PlaywrightError:
+        current_url = ""
+
+    if status is not None and status >= 400:
+        # 차단(429)·서버 오류 화면은 예약 상태를 알려 주지 않는다.
+        print(f"[실패] 장소 상세 페이지가 HTTP {status}로 응답했습니다. 마감으로 판정하지 않습니다.")
+        browser.close()
+        return finish_watch_run(
+            state, None, f"장소 상세 페이지 HTTP {status}",
+            test_message=f"⚠️ 테스트 실패: 장소 상세 페이지 HTTP {status}",
+            test_notify=test_notify,
+        )
+
+    if "nidlogin" in current_url.lower() or "nid.naver.com" in current_url.lower():
+        report_login_needed("장소 상세 페이지 진입", host_path(current_url), test_notify)
+        browser.close()
+        return finish_watch_run(state, None, "장소 상세 페이지가 로그인 화면으로 넘어감")
+
+    deadline = started + FAST_DECISION_TIMEOUT_MS / 1000
+    probe = None
+    last_probe = None
+    while True:
+        try:
+            last_probe = page.evaluate(FAST_PLACE_PROBE_JS)
+        except PlaywrightError as exc:
+            last_probe = None
+            if not is_transient_frame_error(exc) and "Execution context was destroyed" not in str(exc):
+                print(f"[진단] 페이지 상태를 읽지 못했습니다: {short_error(exc)}")
+        if last_probe:
+            probe = last_probe
+            if probe.get("reserve"):
+                break
+            booking = probe.get("booking")
+            if booking is not None and (booking.get("hasId") or booking.get("hasUrl")):
+                # 예약 버튼이 아직 DOM에 안 붙었어도, 서버가 예약 채널을 열어 둔 상태다.
+                print("[확인] 장소 상세 데이터에 예약 채널이 열려 있습니다(예약 버튼과 같은 신호).")
+                break
+            if booking is not None:
+                break
+        if time.monotonic() >= deadline:
+            break
+        page.wait_for_timeout(FAST_POLL_MS)
+
+    if probe is None:
+        print("[실패] 장소 상세 페이지를 읽지 못했습니다. 마감으로 판정하지 않습니다.")
+        browser.close()
+        return finish_watch_run(
+            state, None, "장소 상세 페이지를 읽지 못함",
+            test_message="⚠️ 테스트 실패: 장소 상세 페이지를 읽지 못했습니다 (마감 판정 안 함)",
+            test_notify=test_notify,
+        )
+
+    booking = probe.get("booking")
+    if probe.get("reserve") or (booking is not None and (booking.get("hasId") or booking.get("hasUrl"))):
+        where = probe.get("where") or "장소 상세 데이터(예약 채널 열림)"
+        print(f"[확인] 예약 신호 감지: {where} / 감지까지 {elapsed():.2f}초")
+        msg = (
+            "🔔 대추밭백한의원 예약창이 열렸습니다!\n"
+            f"{BOOKING_LINKS}"
+        )
+        browser.close()
+        print(f"[속도] 확인 완료: 총 {elapsed():.2f}초")
+        return finish_watch_run(
+            state, True, f"빠른 감시: {where}",
+            open_message=msg, test_notify=test_notify,
+        )
+
+    if booking is not None:
+        # 예약 채널이 닫힌 상태(bookingBusinessId·naverBookingUrl 모두 null) = 예약 버튼 없음.
+        print(
+            f"[확인] 예약 신호 없음: 예약 버튼/링크 없음, 장소 상세 데이터도 예약 채널 닫힘 "
+            f"(bookingBusinessId=없음) / 감지까지 {elapsed():.2f}초"
+        )
+        browser.close()
+        print(f"[속도] 확인 완료: 총 {elapsed():.2f}초")
+        return finish_watch_run(
+            state, False, "빠른 감시: 예약 신호 없음(예약 채널 닫힘)",
+            test_message="🧪 GitHub Actions 감시 테스트: 현재 예약 신호 없음 (정상 동작 확인)",
+            test_notify=test_notify,
+        )
+
+    # 페이지가 그려지지 않았거나 예약 정보가 실려 오지 않았다 → 판정 보류(오탐 방지).
+    print(
+        f"[상태] 판정 보류: 예약 신호도, 장소 상세 데이터도 읽지 못했습니다 "
+        f"(title: {probe.get('title') or '?'} / url: {host_path(probe.get('url') or '')} / "
+        f"본문 길이: {probe.get('textLen')})"
+    )
+    browser.close()
+    print(f"[속도] 확인 완료: 총 {elapsed():.2f}초")
+    return finish_watch_run(
+        state, None, "빠른 감시: 장소 상세 데이터를 읽지 못함",
+        test_message="⚠️ 대추밭 감시 테스트: 장소 상세 데이터를 읽지 못했습니다 (마감 판정 안 함)",
+        test_notify=test_notify,
+    )
 
 
 def send_telegram(text: str) -> None:
@@ -762,6 +974,17 @@ def main() -> int:
         # 브라우저 context 생성 직후 네이버 로그인 쿠키를 주입한다.
         injected = inject_naver_cookies(context)
 
+        # 기본은 빠른 감시 모드다. 예약 달력까지 읽어야 할 때만(로그인 쿠키를 새로 넣었을 때 등)
+        # ENABLE_CALENDAR_LOGIN_CHECK=true로 두면 기존 로그인·달력 확인 경로를 그대로 탄다.
+        enable_calendar_check = os.environ.get(
+            "ENABLE_CALENDAR_LOGIN_CHECK", ""
+        ).strip().lower() in ("true", "1", "yes")
+        if not enable_calendar_check:
+            block_heavy_resources(context)
+            return run_fast_watch(browser, context, state, test_notify)
+
+        print("[모드] 달력 확인 모드: 네이버 로그인 상태를 확인하고 예약 달력까지 읽습니다.")
+
         login_state = check_login_state(context)
         logged_in = login_state.startswith("로그인됨")
         # 로그인 여부 자체를 확인하지 못한 경우(프로브 오류). 이런 실행은 '닫힘'을 단정하지 않는다.
@@ -882,7 +1105,7 @@ def main() -> int:
                 msg = (
                     "🔔 대추밭백한의원 예약창이 열린 것으로 보입니다!\n"
                     "(감시 봇이 네이버 비로그인 상태라 날짜까지는 확인하지 못했습니다. 지금 직접 확인해 보세요.)\n"
-                    f"바로 예약하기: {PLACE_URL}"
+                    f"{BOOKING_LINKS}"
                 )
                 return finish_watch_run(
                     state, True, "비로그인 상태에서 예약창 열림 신호(예약하기 링크/로그인 리다이렉트)",
@@ -990,7 +1213,7 @@ def main() -> int:
         msg = (
             "🚨 경주 대추밭백한의원 취소표 오픈!\n"
             f"예약 가능 날짜: {', '.join(found)}\n"
-            f"바로 예약하기: {PLACE_URL}"
+            f"{BOOKING_LINKS}"
         )
         reason = f"로그인 상태에서 달력 확인 ({len(found)}건 예약 가능)"
     else:
