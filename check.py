@@ -77,9 +77,11 @@ def inject_naver_cookies(context) -> int:
 
     if cookies:
         context.add_cookies(cookies)
+        # 값은 절대 출력하지 않는다. 길이만 남겨 시크릿이 잘렸는지/비었는지 판단한다.
+        lengths = ", ".join(f"{c['name']}={len(c['value'])}자" for c in cookies)
         print(
             f"[쿠키] 네이버 로그인 쿠키 {len(cookies)}개를 .naver.com에 주입했습니다 "
-            f"(이름: {', '.join(c['name'] for c in cookies)} / 값은 출력하지 않음)"
+            f"(이름: {', '.join(c['name'] for c in cookies)} / 길이: {lengths} / 값은 출력하지 않음)"
         )
     if missing:
         print(f"[쿠키] {', '.join(missing)} 환경변수가 비어 있어 주입하지 못했습니다. 비로그인 상태로 확인합니다.")
