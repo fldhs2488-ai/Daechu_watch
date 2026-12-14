@@ -307,6 +307,8 @@ def log_page_state(page) -> None:
         if frame is None:
             print("[진단] entryIframe 없음. title=", page.title())
             return
+        if "nidlogin" in (frame.url or ""):
+            print("[진단] 네이버 로그인 페이지로 넘어갔습니다. 예약 캘린더는 로그인해야 볼 수 있습니다.")
         buttons = frame.get_by_role("button")
         btn_count = buttons.count()
         labels = []
