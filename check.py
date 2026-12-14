@@ -1,14 +1,21 @@
 import json
 import os
 import re
+import socket
 import sys
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 
-from playwright.sync_api import Error as PlaywrightError
-from playwright.sync_api import sync_playwright
+# 기본 실행 경로(초고속 모드)는 브라우저를 쓰지 않는다. 예약창이 열렸는지는 네이버가
+# 장소 상세 HTML 첫 응답에 실어 보내는 서버 데이터(naverBooking)만으로 판정된다.
+# 그래서 Playwright·chromium 설치 없이 표준 라이브러리 요청 한 번(약 1.5~2초)이면 끝난다.
+# 브라우저가 정말 필요할 때(USE_BROWSER=true, 또는 달력까지 읽는 모드)만
+# load_browser_stack()이 아래 두 이름을 채운다. 그전에는 'playwright'를 import하지 않는다.
+PlaywrightError = Exception  # 브라우저 경로에서 playwright의 Error 클래스로 교체된다.
+sync_playwright = None       # 브라우저 경로에서 playwright.sync_api.sync_playwright로 교체된다.
 
 PLACE_URL = "https://map.naver.com/p/entry/place/13258169"
 
@@ -69,6 +76,12 @@ def _now_iso() -> str:
     except Exception:  # tzdata가 없는 환경에서도 상태 기록은 계속되게 한다.
         tz = timezone.utc
     return datetime.now(tz).isoformat(timespec="seconds")
+
+
+def short_error(exc: BaseException) -> str:
+    """로그에 남길 한 줄짜리 오류 설명."""
+    first = str(exc).strip().splitlines()
+    return first[0] if first else exc.__class__.__name__
 
 
 def load_watch_state() -> dict:
@@ -163,7 +176,222 @@ def finish_watch_run(state: dict, is_open, reason: str, open_message: str = "",
 
 
 # ---------------------------------------------------------------------------
-# 빠른 감시 모드 (기본)
+# 초고속 모드 (기본): 브라우저 없이 HTTP 조회 한 번으로 예약창 열림/닫힘 판정
+# ---------------------------------------------------------------------------
+# 네이버 장소 상세 페이지는 첫 HTML 응답 안에 장소 상세 JSON을 그대로 실어 보낸다.
+# 브라우저에서 보이는 '예약' 버튼은 그 JSON의 naverBooking 값이 채워질 때 붙으므로,
+# 화면을 그리지 않고 같은 값을 읽어도 판정이 같다.
+#   bookingBusinessId 또는 naverBookingUrl에 값이 있음 → 예약 채널 열림(예약 버튼 있음)
+#   둘 다 null                                      → 예약 채널 닫힘(예약 버튼 없음)
+#   naverBooking 자체가 없음/HTTP 오류/타임아웃/차단 화면 → 판정 보류(이전 상태 유지)
+HTTP_TIMEOUT_S = 20
+# 실패·판독 불가일 때 한 번만 더 시도한다(같은 주소 반복 요청이 차단으로 보이지 않게 2회까지).
+HTTP_ATTEMPTS = 2
+HTTP_RETRY_DELAY_S = 0.8
+
+PLACE_FETCH_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/131.0.0.0 Safari/537.36"
+    ),
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "ko-KR,ko;q=0.9,en-US;q=0.8,en;q=0.7",
+    "Cache-Control": "no-cache",
+    "Pragma": "no-cache",
+    "Connection": "close",
+}
+
+NAVER_BOOKING_RE = re.compile(r'"naverBooking"\s*:\s*\{')
+TITLE_RE = re.compile(r"<title[^>]*>(.*?)</title>", re.S | re.I)
+# 차단·점검 화면에서 흔히 나오는 문구. 판정 보류의 원인을 구분해 남길 때만 쓴다.
+BLOCK_MARKERS = ("자동입력 방지", "captcha", "비정상적인 접근", "서비스 접근이 제한", "요청이 많", "잠시 후")
+
+
+def _extract_json_object(text: str, open_index: int):
+    """open_index의 '{'에서 시작하는 JSON 객체를 문자열 경계를 지키며 잘라낸다."""
+    depth = 0
+    in_string = False
+    escaped = False
+    for i in range(open_index, len(text)):
+        ch = text[i]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return text[open_index:i + 1]
+    return None
+
+
+def _valid_booking_value(value) -> str:
+    """bookingBusinessId / naverBookingUrl 값이 실제로 채워졌는지 본다.
+    None·빈 문자열·문자열 'null'은 값이 없는 것으로 처리한다."""
+    if value is None or isinstance(value, bool):
+        return ""
+    if isinstance(value, (int, float)):
+        return str(value)
+    if isinstance(value, str):
+        out = value.strip()
+        if out and out.lower() not in ("null", "none", "undefined"):
+            return out
+    return ""
+
+
+def parse_naver_booking(html: str) -> list[dict]:
+    """HTML에서 naverBooking 객체를 모두 찾아 dict 목록으로 돌려준다. 없으면 빈 목록."""
+    found = []
+    for match in NAVER_BOOKING_RE.finditer(html or ""):
+        chunk = _extract_json_object(html, match.end() - 1)
+        if not chunk:
+            continue
+        try:
+            data = json.loads(chunk)
+        except ValueError:
+            continue
+        if isinstance(data, dict):
+            found.append(data)
+    return found
+
+
+def judge_booking_objects(objects: list[dict]):
+    """naverBooking 객체 목록으로 예약창 열림 여부를 판정한다.
+    반환: (True/False/None, 근거) — None은 '판정 보류'.
+    하나라도 값이 채워져 있으면 열림으로 본다(알림을 놓치는 쪽이 더 큰 손실이다)."""
+    if not objects:
+        return None, "장소 상세 데이터(naverBooking)를 찾지 못함"
+
+    for data in objects:
+        business_id = _valid_booking_value(data.get("bookingBusinessId"))
+        booking_url = _valid_booking_value(data.get("naverBookingUrl"))
+        if business_id or booking_url:
+            return True, f"예약 채널 열림(bookingBusinessId={business_id or '-'})"
+
+    first = objects[0]
+    return False, (
+        "예약 채널 닫힘(bookingBusinessId·naverBookingUrl 모두 null, "
+        f"bookingButtonName={first.get('bookingButtonName')!r})"
+    )
+
+
+def describe_page(html: str) -> str:
+    """naverBooking을 못 읽었을 때 원인 추정에 쓸 짧은 진단 문구."""
+    title = ""
+    match = TITLE_RE.search(html or "")
+    if match:
+        title = " ".join(match.group(1).split())[:80]
+    sample = (html or "")[:300000].lower()
+    if any(marker.lower() in sample for marker in BLOCK_MARKERS):
+        hint = "차단·점검 화면 의심"
+    elif not (html or ""):
+        hint = "본문 없음"
+    else:
+        hint = "구조 변경 또는 로딩 실패 의심"
+    return f"title: {title or '?'} / {len(html or '')}자 / {hint}"
+
+
+def fetch_place_page(url: str = None):
+    """장소 상세 HTML을 표준 라이브러리 요청 한 번으로 가져온다.
+    반환: (상태 코드, 최종 URL, HTML). 실패는 예외로 올린다."""
+    url = url or PLACE_HOME_URL
+    request = urllib.request.Request(url, headers=PLACE_FETCH_HEADERS, method="GET")
+    with urllib.request.urlopen(request, timeout=HTTP_TIMEOUT_S) as response:
+        status = getattr(response, "status", None) or response.getcode()
+        final_url = response.geturl() or url
+        charset = response.headers.get_content_charset() or "utf-8"
+        body = response.read()
+    return status, final_url, body.decode(charset, "replace")
+
+
+def run_http_watch(state: dict, test_notify: bool) -> int:
+    """초고속 모드(기본): HTTP 조회 한 번으로 예약창 열림/닫힘을 판정한다."""
+    print("[모드] 초고속: 브라우저 없이 장소 상세 데이터(naverBooking)로 판정합니다.")
+    started = time.monotonic()
+
+    is_open = None
+    reason = "장소 상세 데이터를 읽지 못함"
+    detail = ""
+
+    for attempt in range(1, HTTP_ATTEMPTS + 1):
+        try:
+            status, final_url, html = fetch_place_page()
+        except urllib.error.HTTPError as exc:
+            status, final_url, html = exc.code, PLACE_HOME_URL, ""
+            detail = f"HTTP {exc.code}"
+            print(f"[시도 {attempt}/{HTTP_ATTEMPTS}] 장소 상세 페이지가 HTTP {exc.code}로 응답했습니다.")
+        except (urllib.error.URLError, socket.timeout, TimeoutError, OSError, ValueError) as exc:
+            status, final_url, html = None, PLACE_HOME_URL, ""
+            detail = short_error(exc)
+            print(f"[시도 {attempt}/{HTTP_ATTEMPTS}] 장소 상세 페이지를 열지 못했습니다: {detail}")
+        else:
+            elapsed = time.monotonic() - started
+            print(
+                f"[속도] 장소 상세 페이지 응답: HTTP {status} / {len(html)}자 / "
+                f"도달 {elapsed:.2f}초"
+            )
+            if status is not None and status >= 400:
+                detail = f"HTTP {status}"
+                print(f"[시도 {attempt}/{HTTP_ATTEMPTS}] 차단·서버 오류 응답(HTTP {status})입니다. 마감으로 판정하지 않습니다.")
+            elif "nidlogin" in (final_url or "").lower() or "nid.naver.com" in (final_url or "").lower():
+                detail = f"로그인 화면({host_path(final_url)})"
+                print(f"[로그인 필요] 장소 상세 페이지가 로그인 화면으로 넘어갔습니다 ({host_path(final_url)}).")
+            else:
+                verdict, why = judge_booking_objects(parse_naver_booking(html))
+                if verdict is None:
+                    detail = describe_page(html)
+                    print(f"[시도 {attempt}/{HTTP_ATTEMPTS}] 장소 상세 데이터를 읽지 못했습니다 ({detail}).")
+                else:
+                    is_open, reason = verdict, why
+                    break
+
+        if attempt < HTTP_ATTEMPTS:
+            time.sleep(HTTP_RETRY_DELAY_S)
+
+    elapsed = time.monotonic() - started
+
+    if is_open is True:
+        print(f"[확인] 예약 신호 감지: {reason} / 확인까지 {elapsed:.2f}초")
+        msg = (
+            "🔔 대추밭백한의원 예약창이 열렸습니다!\n"
+            f"{BOOKING_LINKS}"
+        )
+        print(f"[속도] 확인 완료: 총 {elapsed:.2f}초")
+        return finish_watch_run(
+            state, True, f"초고속 HTTP: {reason}",
+            open_message=msg, test_notify=test_notify,
+        )
+
+    if is_open is False:
+        print(f"[확인] 예약 신호 없음: {reason} / 확인까지 {elapsed:.2f}초")
+        print(f"[속도] 확인 완료: 총 {elapsed:.2f}초")
+        return finish_watch_run(
+            state, False, f"초고속 HTTP: {reason}",
+            test_message="🧪 GitHub Actions 감시 테스트: 현재 예약 신호 없음 (정상 동작 확인)",
+            test_notify=test_notify,
+        )
+
+    # 페이지를 못 읽었거나 예약 정보가 실려 오지 않았다 → 판정 보류(오탐·누락 방지).
+    print(f"[상태] 판정 보류: {reason} ({detail}). 마감으로 판정하지 않습니다.")
+    print(f"[속도] 확인 완료: 총 {elapsed:.2f}초")
+    return finish_watch_run(
+        state, None, f"초고속 HTTP: {reason}",
+        test_message="⚠️ 대추밭 감시 테스트: 장소 상세 데이터를 읽지 못했습니다 (마감 판정 안 함)",
+        test_notify=test_notify,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 빠른 감시 모드 (브라우저 경로: USE_BROWSER=true)
 # ---------------------------------------------------------------------------
 # 비로그인 감시에서는 '예약 버튼이 화면에 보이는가'만 알면 된다. 그래서
 #   - 지도(map.naver.com) 대신 장소 상세 페이지(pcmap)로 바로 들어가고,
@@ -721,11 +949,6 @@ def wait_calendar_target(page, context, timeout_ms: int = CALENDAR_WAIT_MS):
 # 프레임 분리(Frame was detached) 대응 도우미
 # ---------------------------------------------------------------------------
 
-def short_error(exc: BaseException) -> str:
-    first = str(exc).strip().splitlines()
-    return first[0] if first else exc.__class__.__name__
-
-
 def frame_ready(frame) -> bool:
     """프레임이 붙어 있고 실제 문서(about:blank 아님)를 싣고 있는지 확인한다.
     iframe은 먼저 about:blank로 생겼다가 내용이 채워지므로, 빈 프레임을 붙잡아
@@ -949,16 +1172,38 @@ def log_page_state(page, context=None) -> None:
 
 # ---------------------------------------------------------------------------
 
-def main() -> int:
-    test_notify = os.environ.get("TEST_NOTIFY", "").lower() == "true"
+def load_browser_stack() -> bool:
+    """브라우저 경로가 필요할 때만 playwright를 불러온다. 없으면 False.
+    기본(초고속) 실행에서는 이 함수를 부르지 않으므로 playwright 패키지가 없어도 된다."""
+    global PlaywrightError, sync_playwright
+    if sync_playwright is not None:
+        return True
+    try:
+        from playwright.sync_api import Error as _PlaywrightError
+        from playwright.sync_api import sync_playwright as _sync_playwright
+    except Exception as exc:  # ImportError 포함
+        print(f"[브라우저] Playwright를 불러오지 못했습니다: {short_error(exc)}")
+        return False
+    PlaywrightError = _PlaywrightError
+    sync_playwright = _sync_playwright
+    return True
 
-    # 직전 실행의 판정(예약창 열림/닫힘)을 먼저 읽는다. 이번에 새로 열렸을 때만 알림을 보낸다.
-    state = load_watch_state()
-    print(
-        f"[상태] 직전 판정: {'열림' if state.get('open') is True else '닫힘'} "
-        f"(updated_at: {state.get('updated_at', '기록 없음')})"
-    )
 
+def run_browser_watch(state: dict, test_notify: bool) -> int:
+    """브라우저 경로(USE_BROWSER=true / ENABLE_CALENDAR_LOGIN_CHECK=true).
+    장소 상세 화면을 직접 그려 예약 신호를 보거나, 로그인 상태로 예약 달력까지 읽는다.
+    브라우저를 띄우지 못하면(설치본 없음 등) 감시를 멈추지 않고 HTTP 단독으로 판정한다."""
+    try:
+        return _run_browser_watch(state, test_notify)
+    except Exception as exc:  # 브라우저 실행·드라이버 오류
+        print(
+            f"[브라우저] 브라우저 경로를 실행하지 못했습니다({short_error(exc)}). "
+            "초고속(HTTP 단독) 모드로 확인합니다."
+        )
+        return run_http_watch(state, test_notify)
+
+
+def _run_browser_watch(state: dict, test_notify: bool) -> int:
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
         context = browser.new_context(
@@ -1227,6 +1472,39 @@ def main() -> int:
         test_message="🧪 GitHub Actions 감시 테스트: 전 날짜 마감 확인 완료! (정상 동작 중)",
         test_notify=test_notify,
     )
+
+
+def browser_mode_requested() -> bool:
+    """브라우저 경로로 돌릴지 결정한다(기본은 초고속 HTTP 단독).
+    USE_BROWSER=true: 화면을 그려 예약 신호를 보는 이전 빠른 감시 경로
+    ENABLE_CALENDAR_LOGIN_CHECK=true: 로그인 상태로 예약 달력까지 읽는 경로"""
+    for env_name in ("USE_BROWSER", "ENABLE_CALENDAR_LOGIN_CHECK"):
+        if os.environ.get(env_name, "").strip().lower() in ("true", "1", "yes"):
+            return True
+    return False
+
+
+def main() -> int:
+    test_notify = os.environ.get("TEST_NOTIFY", "").lower() == "true"
+
+    # 직전 실행의 판정(예약창 열림/닫힘)을 먼저 읽는다. 이번에 새로 열렸을 때만 알림을 보낸다.
+    state = load_watch_state()
+    print(
+        f"[상태] 직전 판정: {'열림' if state.get('open') is True else '닫힘'} "
+        f"(updated_at: {state.get('updated_at', '기록 없음')})"
+    )
+
+    if browser_mode_requested():
+        if load_browser_stack():
+            return run_browser_watch(state, test_notify)
+        # 브라우저를 못 쓰면 같은 판정을 HTTP로 대신한다(감시를 멈추지 않는다).
+        print(
+            "[모드] 브라우저 경로를 요청했지만 Playwright를 쓸 수 없어 "
+            "초고속(HTTP 단독) 모드로 이어서 확인합니다. "
+            "화면·달력까지 읽으려면 pip install playwright 로 설치한 환경에서 다시 실행하세요."
+        )
+
+    return run_http_watch(state, test_notify)
 
 
 if __name__ == "__main__":
