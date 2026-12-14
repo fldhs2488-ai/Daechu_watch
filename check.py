@@ -63,11 +63,24 @@ def short_error(exc: BaseException) -> str:
     return first[0] if first else exc.__class__.__name__
 
 
+def frame_ready(frame) -> bool:
+    """프레임이 붙어 있고 실제 문서(about:blank 아님)를 싣고 있는지 확인한다.
+    iframe은 먼저 about:blank로 생겼다가 내용이 채워지므로, 빈 프레임을 붙잡아
+    '예약 버튼 없음'으로 잘못 판정하는 것을 막는다."""
+    try:
+        if frame is None or frame.is_detached():
+            return False
+        url = frame.url or ""
+    except PlaywrightError:
+        return False
+    return url.startswith("http://") or url.startswith("https://")
+
+
 def get_entry_frame(page):
     """지금 붙어 있는 장소 상세(entryIframe) 프레임을 새로 찾는다. 없으면 None."""
     try:
         frame = page.frame(name="entryIframe")
-        if frame is not None and not frame.is_detached():
+        if frame_ready(frame):
             return frame
     except PlaywrightError:
         pass
@@ -79,7 +92,8 @@ def get_entry_frame(page):
 
     for frame in frames:
         try:
-            if "place.naver.com" in frame.url and not frame.is_detached():
+            url = frame.url or ""
+            if ("place.naver.com" in url or "booking.naver.com" in url) and frame_ready(frame):
                 return frame
         except PlaywrightError:
             continue
