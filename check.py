@@ -288,18 +288,20 @@ def log_page_state(page) -> None:
             print("[진단] entryIframe 없음. title=", page.title())
             return
         buttons = frame.locator("button")
-        count = buttons.count()
+        btn_count = buttons.count()
         labels = []
-        for i in range(min(count, 15)):
+        for i in range(min(btn_count, 15)):
             btn = buttons.nth(i)
             label = (btn.get_attribute("aria-label") or btn.inner_text() or "").strip()
             labels.append(" ".join(label.split()) or "(라벨없음)")
-        print(f"[진단] url={frame.url} title={page.title()} buttons={count} labels={labels}")
+        print(f"[진단] url={frame.url} title={page.title()} buttons={btn_count} labels={labels}")
     except PlaywrightError as exc:
         print("[진단] 페이지 상태를 읽지 못했습니다:", short_error(exc))
 
 
 # ---------------------------------------------------------------------------
+
+def main() -> int:
     test_notify = os.environ.get("TEST_NOTIFY", "").lower() == "true"
 
     with sync_playwright() as p:
