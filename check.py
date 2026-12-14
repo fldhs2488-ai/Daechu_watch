@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import sys
 import time
 import urllib.parse
@@ -9,6 +10,12 @@ from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import sync_playwright
 
 PLACE_URL = "https://map.naver.com/p/entry/place/13258169"
+
+# 네이버 예약 달력은 로그인 상태에서만 열린다. GitHub Actions Secrets의
+# NAVER_NID_AUT / NAVER_NID_SES 값을 .naver.com 쿠키(NID_AUT / NID_SES)로 주입한다.
+# 쿠키 값은 어떤 경우에도 출력/로그/커밋에 남기지 않는다.
+NAVER_COOKIE_ENVS = (("NID_AUT", "NAVER_NID_AUT"), ("NID_SES", "NAVER_NID_SES"))
+LOGIN_URL_MARKERS = ("nidlogin", "nid.naver.com")
 
 # 네이버 지도는 장소 상세 iframe(entryIframe)을 다시 붙이는 동안 기존 프레임
 # 참조가 끊긴다(예: "Locator.count: Frame was detached"). 그래서 프레임을 한 번
@@ -21,6 +28,7 @@ ELEMENT_WAIT_MS = 5000
 PAGE_READY_TIMEOUT_MS = 25000
 RESERVE_WAIT_MS = 20000
 ENTER_TIMEOUT_MS = 10000
+CALENDAR_WAIT_MS = 20000
 
 
 def send_telegram(text: str) -> None:
@@ -38,22 +46,319 @@ def send_telegram(text: str) -> None:
         print("Telegram sent:", res.get("ok"))
 
 
-def scan_calendar_buttons(frame) -> list[str]:
+# ---------------------------------------------------------------------------
+# 네이버 로그인 쿠키 주입 / 로그인 리다이렉트 판별
+# ---------------------------------------------------------------------------
+
+def inject_naver_cookies(context) -> int:
+    """NAVER_NID_AUT / NAVER_NID_SES 환경변수를 .naver.com 쿠키로 주입한다.
+    값은 절대 출력하지 않고, 주입한 쿠키 이름/개수만 남긴다."""
+    cookies = []
+    missing = []
+    suspicious = []
+    for cookie_name, env_name in NAVER_COOKIE_ENVS:
+        value = (os.environ.get(env_name) or "").strip()
+        if not value:
+            missing.append(env_name)
+            continue
+        # 워크플로 env가 시크릿으로 치환되지 않은 상태(${{ ... }})면 쿠키로 쓸 수 없다.
+        if "${{" in value or value.startswith("secrets."):
+            suspicious.append(env_name)
+            continue
+        cookies.append({
+            "name": cookie_name,
+            "value": value,
+            "domain": ".naver.com",
+            "path": "/",
+            "httpOnly": True,
+            "secure": True,
+            "sameSite": "Lax",
+        })
+
+    if cookies:
+        context.add_cookies(cookies)
+        print(
+            f"[쿠키] 네이버 로그인 쿠키 {len(cookies)}개를 .naver.com에 주입했습니다 "
+            f"(이름: {', '.join(c['name'] for c in cookies)} / 값은 출력하지 않음)"
+        )
+    if missing:
+        print(f"[쿠키] {', '.join(missing)} 환경변수가 비어 있어 주입하지 못했습니다. 비로그인 상태로 확인합니다.")
+    if suspicious:
+        print(f"[쿠키] {', '.join(suspicious)} 값이 시크릿으로 치환되지 않았습니다(설정 오류로 보임). 비로그인 상태로 확인합니다.")
+    return len(cookies)
+
+
+def host_path(url: str) -> str:
+    """로그에 남길 주소(호스트+경로). 쿼리스트링은 토큰이 섞일 수 있어 버린다."""
+    if not url:
+        return ""
+    try:
+        parts = urllib.parse.urlsplit(url)
+    except ValueError:
+        return url
+    return f"{parts.netloc}{parts.path}"
+
+
+def find_login_redirect(context) -> str:
+    """네이버 로그인 페이지로 실제로 넘어갔는지 확인한다.
+
+    탭 자체가 로그인 주소가 되었거나(예약 페이지가 nidlogin으로 리다이렉트),
+    어느 프레임이든 nidlogin 화면을 싣고 있으면 로그인이 필요한 상태로 본다.
+    지도·장소 페이지에 숨어 있는 네이버 계정 관련 iframe을 잘못 잡지 않도록
+    프레임은 'nidlogin' 화면일 때만 인정한다.
+    반환: 로그인 주소(호스트+경로) 또는 빈 문자열."""
+    for pg in context.pages:
+        try:
+            page_url = pg.url or ""
+            frame_urls = [f.url or "" for f in pg.frames]
+        except PlaywrightError:
+            continue
+
+        low_page = page_url.lower()
+        if "nid.naver.com" in low_page or "nidlogin" in low_page:
+            return host_path(page_url)
+
+        for frame_url in frame_urls:
+            if "nidlogin" in frame_url.lower():
+                return host_path(frame_url)
+    return ""
+
+
+def report_login_needed(where: str, evidence: str, test_notify: bool, cookies_injected: int = 0) -> None:
+    """로그인 리다이렉트를 '마감'과 구분해 명확히 남긴다."""
+    print(
+        f"[로그인 필요(쿠키 만료 또는 무효)] {where}: 네이버 로그인 페이지로 넘어갔습니다 ({evidence}). "
+        "예약 달력은 로그인 상태에서만 열리므로 이번 실행은 예약 여부를 판정하지 않습니다. "
+        "NAVER_NID_AUT / NAVER_NID_SES 시크릿을 새 쿠키로 갱신해야 합니다."
+    )
+    if cookies_injected == 0:
+        print("[로그인 필요] 이번 실행에는 네이버 쿠키가 주입되지 않았습니다(시크릿 미설정 또는 빈 값).")
+    if test_notify:
+        send_telegram(
+            "⚠️ 대추밭 감시 테스트: 네이버 로그인 필요(쿠키 만료 또는 무효). "
+            "예약 달력을 열지 못해 마감으로 판정하지 않았습니다. 쿠키 갱신이 필요합니다."
+        )
+
+
+# ---------------------------------------------------------------------------
+# 예약 달력 읽기 (프레임/페이지 공통)
+# ---------------------------------------------------------------------------
+
+def classify_day_cell(btn) -> tuple[str, str]:
+    """달력 칸 하나를 (라벨, 상태)로 분류한다.
+    상태: 가능 / 마감 / 휴무 / 비활성 / 오늘 / 라벨없음"""
+    try:
+        label = (btn.get_attribute("aria-label") or btn.inner_text() or "").strip()
+    except PlaywrightError:
+        try:
+            label = (btn.inner_text() or "").strip()
+        except PlaywrightError:
+            label = ""
+    label = " ".join(label.split())
+    if not label:
+        return "", "라벨없음"
+
+    try:
+        disabled = btn.is_disabled()
+    except PlaywrightError:
+        disabled = False
+
+    if "마감" in label:
+        return label, "마감"
+    if "휴무" in label or "설날" in label or "추석" in label:
+        return label, "휴무"
+    if disabled:
+        return label, "비활성"
+    if "오늘" in label:
+        # 기존 동작 유지: 오늘 칸은 예약 가능 목록에서 제외하고 따로 표시한다.
+        return label, "오늘"
+    return label, "가능"
+
+
+def scan_calendar_buttons(target) -> list[str]:
+    """target(Frame 또는 Page)의 달력에서 예약 가능 날짜 라벨을 모은다."""
     open_dates = []
-    buttons = frame.locator("table button")
+    buttons = target.locator("table button")
     count = buttons.count()
     for i in range(count):
-        btn = buttons.nth(i)
-        if btn.is_disabled():
-            continue
-        label = (btn.get_attribute("aria-label") or btn.inner_text() or "").strip()
-        label_clean = " ".join(label.split())
-        if not label_clean:
-            continue
-        if any(skip in label_clean for skip in ("마감", "휴무", "오늘", "설날")):
-            continue
-        open_dates.append(label_clean)
+        label, state = classify_day_cell(buttons.nth(i))
+        if state == "가능":
+            open_dates.append(label)
     return open_dates
+
+
+def log_calendar_dump(target, label: str, limit: int = 60) -> None:
+    """달력 칸을 상태별로 로그에 남긴다(실제 달력까지 읽었는지 확인용)."""
+    try:
+        buttons = target.locator("table button")
+        count = buttons.count()
+    except PlaywrightError as exc:
+        print(f"[달력] {label}: 달력 칸을 읽지 못했습니다 ({short_error(exc)})")
+        return
+
+    stats = {}
+    rows = []
+    for i in range(min(count, limit)):
+        cell_label, state = classify_day_cell(buttons.nth(i))
+        stats[state] = stats.get(state, 0) + 1
+        if state != "라벨없음":
+            rows.append(f"{cell_label}={state}")
+    print(f"[달력] {label}: 칸 {count}개 / 상태별 {dict(sorted(stats.items()))}")
+    if rows:
+        print(f"[달력] {label} 칸 목록: " + " | ".join(rows))
+
+
+MONTH_LABEL_JS = """
+() => {
+  const re = /^\\d{4}\\s*[.\\-/]\\s*\\d{1,2}$/;
+  const els = document.querySelectorAll('span, strong, em, b, h2, h3, p, div, button');
+  for (const el of els) {
+    const t = (el.textContent || '').trim().replace(/\\s+/g, '');
+    if (re.test(t)) return t;
+  }
+  return '';
+}
+"""
+
+
+def month_from_cells(target) -> str:
+    """달력 칸 라벨에 연·월이 들어 있으면(예: '2026.12.15') 그 달을 돌려준다."""
+    try:
+        buttons = target.locator("table button")
+        count = min(buttons.count(), 45)
+    except PlaywrightError:
+        return "?"
+    for i in range(count):
+        try:
+            label = buttons.nth(i).get_attribute("aria-label") or buttons.nth(i).inner_text() or ""
+        except PlaywrightError:
+            continue
+        m = re.search(r"(\d{4})\s*[.\-/년]\s*(\d{1,2})", label)
+        if m:
+            return f"{m.group(1)}.{int(m.group(2))}"
+    return "?"
+
+
+def read_month_label(target) -> str:
+    """달력이 보여 주는 달 표시(예: 2026.12)를 읽는다. 못 읽으면 '?'."""
+    # 달 표시는 '2026.12'처럼 그 자체가 한 요소의 글자인 경우가 많아 그 형태만 찾는다.
+    try:
+        text = target.evaluate(MONTH_LABEL_JS)
+    except PlaywrightError:
+        text = ""
+    if text:
+        return text
+
+    # 달 표시 요소를 못 찾으면 달력 칸 라벨의 날짜에서 달을 읽는다.
+    from_cells = month_from_cells(target)
+    if from_cells != "?":
+        return from_cells
+
+    try:
+        body_text = target.locator("body").inner_text(timeout=4000)
+    except PlaywrightError:
+        return "?"
+    if not body_text:
+        return "?"
+    m = re.search(r"(\d{4})\s*[.\-/년]\s*(\d{1,2})(?!\d)", body_text)
+    if not m:
+        return "?"
+    return f"{m.group(1)}.{int(m.group(2))}"
+
+
+def scan_calendar_target(target, label: str, wait_ms: int = ELEMENT_WAIT_MS) -> list[str]:
+    """target의 달력을 프레임 재시도와 함께 읽고, 칸 상태를 로그로 남긴다.
+    읽지 못하면 예외를 올려 '마감'으로 잘못 판정하지 않게 한다."""
+    last_exc = None
+    for attempt in range(1, FRAME_RETRIES + 1):
+        try:
+            locator_attached(target.locator("table button"), wait_ms)
+            result = scan_calendar_buttons(target)
+            log_calendar_dump(target, label)
+            return result
+        except PlaywrightError as exc:
+            if not is_transient_frame_error(exc):
+                raise
+            last_exc = exc
+            print(f"[재시도 {attempt}/{FRAME_RETRIES}] {label}: {short_error(exc)}")
+        if attempt < FRAME_RETRIES:
+            time.sleep(FRAME_RETRY_DELAY_MS / 1000)
+
+    print(f"[실패] {label}: {FRAME_RETRIES}회 재시도 후에도 달력을 읽지 못했습니다 ({short_error(last_exc)})")
+    raise last_exc if last_exc is not None else PlaywrightError(f"{label}: 달력을 읽지 못했습니다")
+
+
+def next_month_button(target, wait_ms: int = 1500):
+    """다음달 버튼(표기가 '다음달'/'다음 달' 등일 수 있다)을 찾는다."""
+    for name in ("다음달", "다음 달", "다음"):
+        loc = target.get_by_role("button", name=name)
+        if locator_attached(loc, wait_ms):
+            return loc
+    return None
+
+
+def press_next_month_target(target, label: str = "다음달 버튼 클릭", wait_ms: int = ELEMENT_WAIT_MS) -> bool:
+    """다음달 버튼이 활성이면 한 번만 누른다. 반환값: 눌렀으면 True."""
+    next_btn = next_month_button(target, wait_ms)
+    if next_btn is None:
+        print(f"[확인] {label}: 다음달 버튼을 찾지 못했습니다. 다음 달은 읽지 않습니다.")
+        return False
+    try:
+        if next_btn.first.is_disabled():
+            print(f"[확인] {label}: 다음달 버튼이 비활성입니다. 다음 달은 아직 열려 있지 않습니다.")
+            return False
+    except PlaywrightError:
+        pass
+    next_btn.first.click(timeout=ENTER_TIMEOUT_MS)
+    print(f"[확인] {label}: 다음달 버튼을 눌렀습니다.")
+    return True
+
+
+def calendar_ready(target, wait_ms: int = 1500) -> bool:
+    """target에 달력 칸(table button)이 실제로 있는지 확인한다."""
+    try:
+        return locator_attached(target.locator("table button"), wait_ms)
+    except PlaywrightError:
+        return False
+
+
+def is_booking_url(url: str) -> bool:
+    low = (url or "").lower()
+    return "booking.naver.com" in low or "/booking" in low
+
+
+def wait_calendar_target(page, context, timeout_ms: int = CALENDAR_WAIT_MS):
+    """예약 달력이 실제로 그려진 대상(Frame 또는 Page)을 찾는다.
+    반환: (설명, target) — 못 찾으면 (None, None)."""
+    deadline = time.monotonic() + timeout_ms / 1000
+    while True:
+        candidates = []
+        frame = get_entry_frame(page)
+        if frame is not None:
+            candidates.append(("장소 상세 프레임", frame))
+        try:
+            page_url = page.url or ""
+        except PlaywrightError:
+            page_url = ""
+        if is_booking_url(page_url):
+            candidates.append((f"예약 페이지({host_path(page_url)})", page))
+        for pg in context.pages:
+            if pg is page:
+                continue
+            try:
+                pg_url = pg.url or ""
+            except PlaywrightError:
+                continue
+            if pg_url.startswith("http"):
+                candidates.append((f"예약 페이지({host_path(pg_url)})", pg))
+
+        for label, target in candidates:
+            if calendar_ready(target):
+                return label, target
+
+        if time.monotonic() >= deadline:
+            return None, None
+        page.wait_for_timeout(500)
 
 
 # ---------------------------------------------------------------------------
@@ -256,57 +561,21 @@ def has_reserve_calendar(frame, wait_ms: int = ELEMENT_WAIT_MS) -> bool:
     return locator_attached(frame.locator("table button"), wait_ms)
 
 
-def scan_calendar(page, label: str, wait_ms: int = ELEMENT_WAIT_MS) -> list[str]:
-    """예약 캘린더의 예약 가능 날짜를 프레임 재시도와 함께 읽는다."""
-
-    def step(frame):
-        locator_attached(frame.locator("table button"), wait_ms)
-        return scan_calendar_buttons(frame)
-
-    return run_with_frame_retry(page, step, label)
-
-
-def press_next_month(page, retries: int = FRAME_RETRIES, wait_ms: int = ELEMENT_WAIT_MS) -> bool:
-    """다음달 버튼이 활성이면 한 번만 누른다. 반환값: 눌렀으면 True."""
-    clicked = False
-    last_exc = None
-    for attempt in range(1, retries + 1):
-        try:
-            frame = wait_entry_frame(page)
-            if frame is None:
-                raise PlaywrightError("entryIframe을 찾지 못했습니다")
-
-            next_btn = frame.get_by_role("button", name="다음달")
-            if not locator_attached(next_btn, wait_ms):
-                return clicked
-            if next_btn.first.is_disabled():
-                return clicked
-            if clicked:
-                # 이미 눌렀다면 두 번 넘기지 않는다(한 달 건너뛰기 방지).
-                return True
-            clicked = True
-            next_btn.first.click(timeout=ENTER_TIMEOUT_MS)
-            return True
-        except PlaywrightError as exc:
-            if not is_transient_frame_error(exc):
-                raise
-            last_exc = exc
-            log_retry(attempt, retries, "다음달 버튼 클릭", exc)
-            if attempt < retries:
-                page.wait_for_timeout(FRAME_RETRY_DELAY_MS)
-
-    print(f"[실패] 다음달 버튼 클릭: {retries}회 재시도 후에도 누르지 못했습니다 ({short_error(last_exc)})")
-    raise last_exc
-
-
 # ---------------------------------------------------------------------------
 
-def log_page_state(page) -> None:
+def log_page_state(page, context=None) -> None:
     """예약 요소를 찾지 못했을 때 원인을 로그로 남긴다(진단용, 동작에는 영향 없음)."""
+    if context is not None:
+        login = find_login_redirect(context)
+        if login:
+            print(f"[진단] 네이버 로그인 페이지로 넘어갔습니다: {login}")
     try:
         frame = wait_entry_frame(page, timeout_ms=5000)
         if frame is None:
-            print("[진단] entryIframe 없음. title=", page.title())
+            try:
+                print("[진단] entryIframe 없음. url=", host_path(page.url), "title=", page.title())
+            except PlaywrightError as exc:
+                print("[진단] entryIframe 없음. 페이지 상태를 읽지 못했습니다:", short_error(exc))
             return
         if "nidlogin" in (frame.url or ""):
             print("[진단] 네이버 로그인 페이지로 넘어갔습니다. 예약 캘린더는 로그인해야 볼 수 있습니다.")
@@ -317,7 +586,7 @@ def log_page_state(page) -> None:
             btn = buttons.nth(i)
             label = (btn.get_attribute("aria-label") or btn.inner_text() or "").strip()
             labels.append(" ".join(label.split()) or "(라벨없음)")
-        print(f"[진단] url={frame.url} title={page.title()} buttons={btn_count} labels={labels}")
+        print(f"[진단] url={host_path(frame.url)} title={page.title()} buttons={btn_count} labels={labels}")
     except PlaywrightError as exc:
         print("[진단] 페이지 상태를 읽지 못했습니다:", short_error(exc))
 
@@ -339,8 +608,17 @@ def main() -> int:
                 "Chrome/131.0.0.0 Safari/537.36"
             ),
         )
+        # 브라우저 context 생성 직후 네이버 로그인 쿠키를 주입한다.
+        injected = inject_naver_cookies(context)
+
         page = context.new_page()
         page.goto(PLACE_URL, wait_until="domcontentloaded", timeout=30000)
+
+        login_url = find_login_redirect(context)
+        if login_url:
+            report_login_needed("장소 페이지 진입", login_url, test_notify, injected)
+            browser.close()
+            return 0
 
         try:
             page.wait_for_selector("iframe#entryIframe", timeout=ENTRY_FRAME_TIMEOUT_MS)
@@ -350,24 +628,35 @@ def main() -> int:
 
         entry_frame = wait_entry_frame(page)
         if entry_frame is None:
-            frame_urls = [f.url for f in page.frames]
+            frame_urls = [host_path(f.url) for f in page.frames]
             print("장소 상세 iframe을 찾지 못했습니다. title=", page.title(), "frames=", frame_urls)
+            login_url = find_login_redirect(context)
+            if login_url:
+                report_login_needed("장소 상세 iframe 진입", login_url, test_notify)
             browser.close()
-            if test_notify:
+            if test_notify and not login_url:
                 send_telegram(f"⚠️ 테스트 실패: iframe 미탐지 (title: {page.title()})")
             return 0
 
         if wait_frame_rendered(page) is None:
             print("장소 상세 페이지가 제때 그려지지 않았습니다. 마감으로 판정하지 않습니다.")
-            log_page_state(page)
+            log_page_state(page, context)
+            login_url = find_login_redirect(context)
+            if login_url:
+                report_login_needed("장소 상세 페이지 렌더링", login_url, test_notify)
             browser.close()
-            if test_notify:
+            if test_notify and not login_url:
                 send_telegram(f"⚠️ 테스트 실패: 장소 페이지 렌더링 지연 (title: {page.title()})")
             return 0
 
         if count_element(page, reserve_button_locator, "예약 버튼 확인", wait_ms=RESERVE_WAIT_MS) == 0:
             print("예약 버튼 없음 (전체 마감)")
-            log_page_state(page)
+            log_page_state(page, context)
+            login_url = find_login_redirect(context)
+            if login_url:
+                report_login_needed("예약 버튼 확인", login_url, test_notify)
+                browser.close()
+                return 0
             browser.close()
             if test_notify:
                 send_telegram("🧪 GitHub Actions 감시 테스트: 현재 예약 버튼 없음 (정상 동작 확인)")
@@ -378,31 +667,85 @@ def main() -> int:
             print("예약 버튼이 더 이상 보이지 않습니다. 예약하기 링크로 상태를 확인합니다.")
         page.wait_for_timeout(2500)
 
+        login_url = find_login_redirect(context)
+        if login_url:
+            report_login_needed("예약 버튼 클릭 후", login_url, test_notify)
+            browser.close()
+            return 0
+
         if count_element(page, reserve_link_locator, "예약하기 링크 확인") == 0:
             print("예약하기 링크 없음 (전체 마감)")
-            log_page_state(page)
+            log_page_state(page, context)
             browser.close()
             if test_notify:
                 send_telegram("🧪 GitHub Actions 감시 테스트: 예약하기 링크 없음 (정상 동작 확인)")
             return 0
 
+        pages_before = list(context.pages)
         if not click_element(page, reserve_link_locator, "예약하기 링크 클릭", done_check=has_reserve_calendar):
             print("예약하기 링크가 더 이상 보이지 않습니다. 예약 캘린더로 상태를 확인합니다.")
         page.wait_for_timeout(2500)
 
+        login_url = find_login_redirect(context)
+        if login_url:
+            report_login_needed("예약하기 링크 클릭 후", login_url, test_notify)
+            browser.close()
+            return 0
+
+        # 예약하기가 새 탭(booking.naver.com)을 열 수도, 장소 상세 프레임 안에서
+        # 달력을 열 수도 있다. 달력 칸이 실제로 있는 쪽을 대상으로 삼는다.
+        target_label, target = wait_calendar_target(page, context)
+        if target is None:
+            login_url = find_login_redirect(context)
+            if login_url:
+                report_login_needed("예약 달력 열기", login_url, test_notify)
+                browser.close()
+                return 0
+            opened = [host_path(pg.url) for pg in context.pages if pg not in pages_before]
+            print("예약 달력을 찾지 못했습니다. 마감으로 판정하지 않습니다.", "새 탭:", opened)
+            log_page_state(page, context)
+            browser.close()
+            if test_notify:
+                send_telegram("⚠️ 대추밭 감시 테스트: 예약 달력을 열지 못했습니다 (마감 판정 안 함)")
+            return 0
+
+        print(f"[달력] 달력을 읽을 대상: {target_label}")
+        if target_label.startswith("예약 페이지"):
+            try:
+                target.wait_for_load_state("domcontentloaded", timeout=10000)
+            except PlaywrightError:
+                pass
+
         found = []
 
         # 이번 달 확인
-        this_month = scan_calendar(page, "이번달 캘린더 확인")
+        this_month_label = read_month_label(target)
+        print(f"[달력] 이번 달 표시: {this_month_label}")
+        this_month = scan_calendar_target(target, "이번달 캘린더 확인")
         for d in this_month:
             found.append(f"이번달 {d}")
 
         # 다음 달 확인
-        if press_next_month(page):
-            page.wait_for_timeout(1500)
-            next_month = scan_calendar(page, "다음달 캘린더 확인")
+        if press_next_month_target(target):
+            before_label = this_month_label
+            after_label = before_label
+            for _ in range(12):
+                time.sleep(0.5)
+                after_label = read_month_label(target)
+                if after_label != before_label:
+                    break
+            print(f"[달력] 다음 달 표시: {after_label}")
+            if after_label == before_label:
+                print("[확인] 다음달 버튼을 눌렀지만 달 표시가 바뀌지 않았습니다. 지금 보이는 달을 다시 읽습니다.")
+            next_month = scan_calendar_target(target, "다음달 캘린더 확인")
             for d in next_month:
                 found.append(f"다음달 {d}")
+
+        # 로그인 상태로 달력까지 읽었는지 남긴다(테스트 확인용).
+        print(
+            f"[확인] 로그인 상태로 예약 달력 확인 완료: {this_month_label} {len(this_month)}건, "
+            f"다음달 {len(found) - len(this_month)}건"
+        )
 
         browser.close()
 
