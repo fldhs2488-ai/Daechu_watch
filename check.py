@@ -185,9 +185,10 @@ def finish_watch_run(state: dict, is_open, reason: str, open_message: str = "",
 #   둘 다 null                                      → 예약 채널 닫힘(예약 버튼 없음)
 #   naverBooking 자체가 없음/HTTP 오류/타임아웃/차단 화면 → 판정 보류(이전 상태 유지)
 HTTP_TIMEOUT_S = 20
-# 실패·판독 불가일 때 한 번만 더 시도한다(같은 주소 반복 요청이 차단으로 보이지 않게 2회까지).
-HTTP_ATTEMPTS = 2
-HTTP_RETRY_DELAY_S = 0.8
+# 1분 주기 실행 한 번 안에서 20초 간격으로 최대 3회 확인한다(0초 → 20초 → 40초, 총 45초 안팎).
+# 예약창이 열리면 그 회차에서 바로 알림을 보내고 남은 대기는 건너뛴다.
+HTTP_ROUNDS = 3
+HTTP_ROUND_INTERVAL_S = 20
 
 PLACE_FETCH_HEADERS = {
     "User-Agent": (
@@ -314,78 +315,100 @@ def fetch_place_page(url: str = None):
 
 
 def run_http_watch(state: dict, test_notify: bool) -> int:
-    """초고속 모드(기본): HTTP 조회 한 번으로 예약창 열림/닫힘을 판정한다."""
-    print("[모드] 초고속: 브라우저 없이 장소 상세 데이터(naverBooking)로 판정합니다.")
+    """초고속 모드(기본): HTTP 조회로 예약창 열림/닫힘을 판정한다.
+
+    일반 실행은 20초 간격으로 최대 3회 확인한다(0초 → 20초 → 40초).
+    - 어느 회차든 '닫힘 → 열림'이면 그 자리에서 알림을 보내고 상태를 저장한 뒤 바로 끝낸다.
+    - 3회 모두 닫힘이면 마지막 판정을 저장하고 끝낸다.
+    - 판정 보류(HTTP 오류·429 차단·naverBooking 누락)면 원인을 남기고 이전 상태를 그대로 둔 채 끝낸다.
+    TEST_NOTIFY=true(테스트 실행)는 한 번만 확인한다.
+    """
+    rounds = 1 if test_notify else HTTP_ROUNDS
+    print(
+        "[모드] 초고속: 브라우저 없이 장소 상세 데이터(naverBooking)로 판정합니다 "
+        f"(확인 {rounds}회 / 간격 {HTTP_ROUND_INTERVAL_S}초)."
+    )
     started = time.monotonic()
 
-    is_open = None
-    reason = "장소 상세 데이터를 읽지 못함"
-    detail = ""
+    closed_reason = "예약 채널 닫힘"
+    last_reason = closed_reason
 
-    for attempt in range(1, HTTP_ATTEMPTS + 1):
+    for round_index in range(1, rounds + 1):
+        if round_index > 1:
+            target = started + HTTP_ROUND_INTERVAL_S * (round_index - 1)
+            delay = target - time.monotonic()
+            if delay > 0:
+                print(f"[대기] {delay:.0f}초 뒤 {round_index}/{rounds}회차 확인을 시작합니다.")
+                time.sleep(delay)
+
+        round_started = time.monotonic()
+        print(f"[회차 {round_index}/{rounds}] 장소 상세 페이지 확인")
+        verdict = None
+        detail = ""
+
         try:
             status, final_url, html = fetch_place_page()
         except urllib.error.HTTPError as exc:
             status, final_url, html = exc.code, PLACE_HOME_URL, ""
             detail = f"HTTP {exc.code}"
-            print(f"[시도 {attempt}/{HTTP_ATTEMPTS}] 장소 상세 페이지가 HTTP {exc.code}로 응답했습니다.")
-        except (urllib.error.URLError, socket.timeout, TimeoutError, OSError, ValueError) as exc:
+            print(f"[실패] 장소 상세 페이지가 HTTP {exc.code}로 응답했습니다. 마감으로 판정하지 않습니다.")
+        except (urllib.error.URLError, socket.timeout, TimeoutError, OSError) as exc:
             status, final_url, html = None, PLACE_HOME_URL, ""
             detail = short_error(exc)
-            print(f"[시도 {attempt}/{HTTP_ATTEMPTS}] 장소 상세 페이지를 열지 못했습니다: {detail}")
+            print(f"[실패] 장소 상세 페이지를 열지 못했습니다: {detail}")
         else:
-            elapsed = time.monotonic() - started
-            print(
-                f"[속도] 장소 상세 페이지 응답: HTTP {status} / {len(html)}자 / "
-                f"도달 {elapsed:.2f}초"
-            )
+            took = time.monotonic() - round_started
+            print(f"[속도] 장소 상세 페이지 응답: HTTP {status} / {len(html)}자 / {took:.2f}초")
             if status is not None and status >= 400:
                 detail = f"HTTP {status}"
-                print(f"[시도 {attempt}/{HTTP_ATTEMPTS}] 차단·서버 오류 응답(HTTP {status})입니다. 마감으로 판정하지 않습니다.")
+                print(f"[실패] 차단·서버 오류 응답(HTTP {status})입니다. 마감으로 판정하지 않습니다.")
             elif "nidlogin" in (final_url or "").lower() or "nid.naver.com" in (final_url or "").lower():
                 detail = f"로그인 화면({host_path(final_url)})"
                 print(f"[로그인 필요] 장소 상세 페이지가 로그인 화면으로 넘어갔습니다 ({host_path(final_url)}).")
             else:
                 verdict, why = judge_booking_objects(parse_naver_booking(html))
+                last_reason = why
                 if verdict is None:
                     detail = describe_page(html)
-                    print(f"[시도 {attempt}/{HTTP_ATTEMPTS}] 장소 상세 데이터를 읽지 못했습니다 ({detail}).")
-                else:
-                    is_open, reason = verdict, why
-                    break
+                    print(f"[실패] 장소 상세 데이터를 읽지 못했습니다 ({detail}).")
 
-        if attempt < HTTP_ATTEMPTS:
-            time.sleep(HTTP_RETRY_DELAY_S)
+        if verdict is None:
+            # 판정 보류: 마감으로 단정하지도, 다음 회차로 넘어가지도 않고 이전 상태를 그대로 둔다.
+            print(
+                f"[상태] 판정 보류({detail or '원인 미상'}): 마감으로 판정하지 않고, "
+                f"이전 상태({'열림' if state.get('open') is True else '닫힘'})를 그대로 둔 채 끝냅니다. "
+                "반복되면 차단(429)·구조 변경 여부를 확인하세요."
+            )
+            print(f"[속도] 확인 완료: 총 {time.monotonic() - started:.2f}초")
+            return finish_watch_run(
+                state, None, f"초고속 HTTP: 장소 상세 데이터를 읽지 못함({detail or '원인 미상'})",
+                test_message="⚠️ 대추밭 감시 테스트: 장소 상세 데이터를 읽지 못했습니다 (마감 판정 안 함)",
+                test_notify=test_notify,
+            )
 
-    elapsed = time.monotonic() - started
+        if verdict is True:
+            print(f"[확인] 예약 신호 감지: {why} / 확인까지 {time.monotonic() - started:.2f}초")
+            msg = (
+                "🔔 대추밭백한의원 예약창이 열렸습니다!\n"
+                f"{BOOKING_LINKS}"
+            )
+            print(f"[속도] 확인 완료: 총 {time.monotonic() - started:.2f}초")
+            return finish_watch_run(
+                state, True, f"초고속 HTTP: {why}",
+                open_message=msg, test_notify=test_notify,
+            )
 
-    if is_open is True:
-        print(f"[확인] 예약 신호 감지: {reason} / 확인까지 {elapsed:.2f}초")
-        msg = (
-            "🔔 대추밭백한의원 예약창이 열렸습니다!\n"
-            f"{BOOKING_LINKS}"
-        )
-        print(f"[속도] 확인 완료: 총 {elapsed:.2f}초")
-        return finish_watch_run(
-            state, True, f"초고속 HTTP: {reason}",
-            open_message=msg, test_notify=test_notify,
-        )
+        # 닫힘: 다음 회차를 확인한다.
+        print(f"[확인] 예약 신호 없음: {why}")
 
-    if is_open is False:
-        print(f"[확인] 예약 신호 없음: {reason} / 확인까지 {elapsed:.2f}초")
-        print(f"[속도] 확인 완료: 총 {elapsed:.2f}초")
-        return finish_watch_run(
-            state, False, f"초고속 HTTP: {reason}",
-            test_message="🧪 GitHub Actions 감시 테스트: 현재 예약 신호 없음 (정상 동작 확인)",
-            test_notify=test_notify,
-        )
-
-    # 페이지를 못 읽었거나 예약 정보가 실려 오지 않았다 → 판정 보류(오탐·누락 방지).
-    print(f"[상태] 판정 보류: {reason} ({detail}). 마감으로 판정하지 않습니다.")
-    print(f"[속도] 확인 완료: 총 {elapsed:.2f}초")
+    print(
+        f"[확인] {rounds}회 모두 예약 신호 없음({last_reason}). "
+        f"총 {time.monotonic() - started:.2f}초"
+    )
+    print(f"[속도] 확인 완료: 총 {time.monotonic() - started:.2f}초")
     return finish_watch_run(
-        state, None, f"초고속 HTTP: {reason}",
-        test_message="⚠️ 대추밭 감시 테스트: 장소 상세 데이터를 읽지 못했습니다 (마감 판정 안 함)",
+        state, False, f"초고속 HTTP: {last_reason}({rounds}회 확인)",
+        test_message="🧪 GitHub Actions 감시 테스트: 현재 예약 신호 없음 (정상 동작 확인)",
         test_notify=test_notify,
     )
 
