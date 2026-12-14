@@ -19,6 +19,7 @@ FRAME_RETRY_DELAY_MS = 1800
 ENTRY_FRAME_TIMEOUT_MS = 15000
 ELEMENT_WAIT_MS = 5000
 PAGE_READY_TIMEOUT_MS = 25000
+RESERVE_WAIT_MS = 20000
 ENTER_TIMEOUT_MS = 10000
 
 
@@ -364,7 +365,7 @@ def main() -> int:
                 send_telegram(f"⚠️ 테스트 실패: 장소 페이지 렌더링 지연 (title: {page.title()})")
             return 0
 
-        if count_element(page, reserve_button_locator, "예약 버튼 확인", wait_ms=ENTER_TIMEOUT_MS) == 0:
+        if count_element(page, reserve_button_locator, "예약 버튼 확인", wait_ms=RESERVE_WAIT_MS) == 0:
             print("예약 버튼 없음 (전체 마감)")
             log_page_state(page)
             browser.close()
