@@ -2,13 +2,24 @@ name: 대추밭백한의원 취소표 감시
 
 on:
   schedule:
-    - cron: "*/5 * * * *"
+    # 사용자 요청: 1분 간격으로 감시.
+    # 다만 GitHub Actions 스케줄은 최소 5분 간격까지만 지원합니다
+    # ("The shortest interval you can run scheduled workflows is once every 5 minutes").
+    # 그래서 이 cron은 실제로는 약 5분 간격으로 실행됩니다. 1분 간격이 꼭 필요하면
+    # 외부 스케줄러가 workflow_dispatch를 1분마다 호출하도록 바꿔야 합니다.
+    - cron: "* * * * *"
   workflow_dispatch:
     inputs:
       test_notify:
         description: "마감 상태여도 테스트 알림 보내기"
         required: false
         default: "false"
+
+# 앞 실행이 완전히 끝나 .watch_state(예약창 열림/닫힘 상태)를 캐시에 저장한 뒤에만
+# 다음 실행이 시작되도록 줄을 세운다. 중복 알림 방지 상태가 꼬이지 않게 한다.
+concurrency:
+  group: daechu-watch
+  cancel-in-progress: false
 
 jobs:
   check:
@@ -22,10 +33,30 @@ jobs:
       - run: |
           pip install playwright
           playwright install chromium
-      - env:
+      # 직전 실행이 남긴 예약창 상태(state.json)를 복원한다. 없으면 빈 디렉터리로 시작한다.
+      - name: 이전 실행의 예약창 상태 복원
+        uses: actions/cache/restore@v4
+        with:
+          path: .watch_state
+          key: daechu-watch-state-${{ github.run_id }}
+          restore-keys: daechu-watch-state-
+      - name: 감시 실행
+        env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           NAVER_NID_AUT: ${{ secrets.NAVER_NID_AUT }}
           NAVER_NID_SES: ${{ secrets.NAVER_NID_SES }}
           TEST_NOTIFY: ${{ github.event.inputs.test_notify || 'false' }}
         run: python check.py
+      # check.py가 중간에 예외로 끝나도 저장 스텝이 실패하지 않도록 디렉터리를 보장한다.
+      - name: 상태 디렉터리 보장
+        if: always()
+        run: mkdir -p .watch_state
+      # 이번 실행의 판정을 다음 실행으로 넘긴다. 키가 실행마다 달라 캐시가 덮어써지지 않고,
+      # 다음 실행은 restore-keys로 가장 최근 것 하나를 복원한다.
+      - name: 이번 실행의 예약창 상태 저장
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: .watch_state
+          key: daechu-watch-state-${{ github.run_id }}
