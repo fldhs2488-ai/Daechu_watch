@@ -122,7 +122,8 @@ def wait_frame_rendered(page, timeout_ms: int = PAGE_READY_TIMEOUT_MS):
         frame = wait_entry_frame(page, timeout_ms=ELEMENT_WAIT_MS)
         if frame is not None:
             try:
-                if frame.locator("button").count() > 0:
+                # 네이버 장소 페이지는 <button> 대신 role=button 요소를 많이 쓴다.
+                if frame.get_by_role("button").count() > 0:
                     return frame
             except PlaywrightError:
                 pass
@@ -306,7 +307,7 @@ def log_page_state(page) -> None:
         if frame is None:
             print("[진단] entryIframe 없음. title=", page.title())
             return
-        buttons = frame.locator("button")
+        buttons = frame.get_by_role("button")
         btn_count = buttons.count()
         labels = []
         for i in range(min(btn_count, 15)):
