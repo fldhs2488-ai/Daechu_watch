@@ -30,9 +30,11 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: |
-          pip install playwright
-          playwright install chromium
+      # 초고속 모드: check.py가 표준 라이브러리(urllib)로 장소 상세 HTML을 받아
+      # naverBooking(예약 채널) 값만 읽는다. 브라우저도, 추가 패키지도 필요 없어서
+      # pip install / playwright install 스텝을 두지 않는다(설치 대기 0초).
+      # 한 번의 실행에서 20초 간격으로 최대 3회(0·20·40초) 확인하고, 예약창이 열리면
+      # 그 자리에서 알림을 보낸 뒤 남은 대기 없이 끝난다(보통 45초 안쪽).
       # 직전 실행이 남긴 예약창 상태(state.json)를 복원한다. 없으면 빈 디렉터리로 시작한다.
       - name: 이전 실행의 예약창 상태 복원
         uses: actions/cache/restore@v4
