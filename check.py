@@ -1,11 +1,24 @@
+import json
 import os
 import sys
+import time
 import urllib.parse
 import urllib.request
-import json
+
+from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import sync_playwright
 
 PLACE_URL = "https://map.naver.com/p/entry/place/13258169"
+
+# 네이버 지도는 장소 상세 iframe(entryIframe)을 다시 붙이는 동안 기존 프레임
+# 참조가 끊긴다(예: "Locator.count: Frame was detached"). 그래서 프레임을 한 번
+# 잡아 두고 계속 쓰지 않고, 확인·클릭이 필요한 단계마다 지금 붙어 있는 프레임을
+# 새로 잡는다. 그 사이에 끊기면 잠시 기다렸다가 최대 FRAME_RETRIES회까지 다시 시도한다.
+FRAME_RETRIES = 3
+FRAME_RETRY_DELAY_MS = 1800
+ENTRY_FRAME_TIMEOUT_MS = 15000
+ELEMENT_WAIT_MS = 5000
+ENTER_TIMEOUT_MS = 10000
 
 
 def send_telegram(text: str) -> None:
@@ -41,6 +54,218 @@ def scan_calendar_buttons(frame) -> list[str]:
     return open_dates
 
 
+# ---------------------------------------------------------------------------
+# 프레임 분리(Frame was detached) 대응 도우미
+# ---------------------------------------------------------------------------
+
+def short_error(exc: BaseException) -> str:
+    first = str(exc).strip().splitlines()
+    return first[0] if first else exc.__class__.__name__
+
+
+def get_entry_frame(page):
+    """지금 붙어 있는 장소 상세(entryIframe) 프레임을 새로 찾는다. 없으면 None."""
+    try:
+        frame = page.frame(name="entryIframe")
+        if frame is not None and not frame.is_detached():
+            return frame
+    except PlaywrightError:
+        pass
+
+    try:
+        frames = list(page.frames)
+    except PlaywrightError:
+        return None
+
+    for frame in frames:
+        try:
+            if "place.naver.com" in frame.url and not frame.is_detached():
+                return frame
+        except PlaywrightError:
+            continue
+    return None
+
+
+def wait_entry_frame(page, timeout_ms: int = ENTRY_FRAME_TIMEOUT_MS):
+    """entryIframe이 다시 붙을 때까지 기다렸다가 반환한다. 없으면 None."""
+    deadline = time.monotonic() + timeout_ms / 1000
+    while True:
+        frame = get_entry_frame(page)
+        if frame is not None:
+            return frame
+        if time.monotonic() >= deadline:
+            return None
+        page.wait_for_timeout(300)
+
+
+def is_transient_frame_error(exc: BaseException) -> bool:
+    """프레임이 다시 붙는 동안 생기는 일시적 오류인지 판단한다."""
+    msg = str(exc).lower()
+    return (
+        "frame was detached" in msg
+        or "detached" in msg
+        or "execution context was destroyed" in msg
+        or "navigating and changing the document" in msg
+        or "element is not attached" in msg
+    )
+
+
+def log_retry(attempt: int, retries: int, label: str, exc: BaseException) -> None:
+    print(
+        f"[재시도 {attempt}/{retries}] {label}: 프레임이 분리되었습니다. "
+        f"{FRAME_RETRY_DELAY_MS / 1000:.1f}초 기다렸다가 다시 시도합니다 "
+        f"({short_error(exc)})"
+    )
+
+
+def run_with_frame_retry(page, step, label: str, retries: int = FRAME_RETRIES):
+    """step(frame)을 실행하되, 프레임이 분리되면 새 프레임을 잡아 다시 시도한다.
+    step은 값을 반환할 수 있고, 모든 재시도가 실패하면 마지막 오류를 올린다."""
+    last_exc = None
+    for attempt in range(1, retries + 1):
+        frame = wait_entry_frame(page)
+        if frame is None:
+            last_exc = PlaywrightError("entryIframe을 찾지 못했습니다")
+            print(f"[재시도 {attempt}/{retries}] {label}: entryIframe이 아직 없습니다.")
+        else:
+            try:
+                return step(frame)
+            except PlaywrightError as exc:
+                if not is_transient_frame_error(exc):
+                    raise
+                last_exc = exc
+                log_retry(attempt, retries, label, exc)
+        if attempt < retries:
+            page.wait_for_timeout(FRAME_RETRY_DELAY_MS)
+
+    print(f"[실패] {label}: {retries}회 재시도 후에도 프레임을 잡지 못했습니다 ({short_error(last_exc)})")
+    raise last_exc
+
+
+def locator_attached(locator, timeout_ms: int = ELEMENT_WAIT_MS) -> bool:
+    """요소가 화면/DOM에 붙어 있는지 잠깐 기다려 확인한다."""
+    try:
+        locator.first.wait_for(state="attached", timeout=timeout_ms)
+        return True
+    except PlaywrightError:
+        return False
+
+
+def count_element(page, finder, label: str, wait_ms: int = ELEMENT_WAIT_MS) -> int:
+    """finder(frame)로 잡은 요소의 개수를 프레임 재시도와 함께 센다."""
+
+    def step(frame):
+        loc = finder(frame)
+        locator_attached(loc, wait_ms)
+        return loc.count()
+
+    return run_with_frame_retry(page, step, label)
+
+
+def click_element(page, finder, label: str, done_check=None, retries: int = FRAME_RETRIES,
+                  wait_ms: int = ELEMENT_WAIT_MS) -> bool:
+    """finder(frame) 요소를 한 번만 클릭한다.
+
+    클릭 직후 프레임이 분리될 수 있는데, 그때 같은 클릭을 두 번 하면 패널이 닫히는 등
+    상태가 달라지므로 done_check(이미 반영됐는지 확인)로 먼저 판단한 뒤 필요할 때만 다시 누른다.
+    반환값: True(클릭했거나 이미 반영됨) / False(누를 요소가 없음)"""
+
+    clicked = False
+    last_exc = None
+    for attempt in range(1, retries + 1):
+        frame = wait_entry_frame(page)
+        if frame is None:
+            last_exc = PlaywrightError("entryIframe을 찾지 못했습니다")
+            print(f"[재시도 {attempt}/{retries}] {label}: entryIframe이 아직 없습니다.")
+        else:
+            try:
+                if clicked and done_check is not None and done_check(frame, wait_ms):
+                    print(f"[확인] {label}: 앞선 시도의 클릭이 이미 반영되었습니다.")
+                    return True
+
+                loc = finder(frame)
+                if not locator_attached(loc, wait_ms):
+                    # 요소가 사라졌다 = 앞선 클릭이 반영된 것으로 본다.
+                    return clicked
+
+                clicked = True
+                loc.first.click(timeout=ENTER_TIMEOUT_MS)
+                return True
+            except PlaywrightError as exc:
+                if not is_transient_frame_error(exc):
+                    raise
+                last_exc = exc
+                log_retry(attempt, retries, label, exc)
+        if attempt < retries:
+            page.wait_for_timeout(FRAME_RETRY_DELAY_MS)
+
+    print(f"[실패] {label}: {retries}회 재시도 후에도 클릭하지 못했습니다 ({short_error(last_exc)})")
+    raise last_exc
+
+
+def reserve_button_locator(frame):
+    return frame.get_by_role("button", name="예약", exact=True)
+
+
+def reserve_link_locator(frame):
+    return frame.locator("a", has_text="예약하기")
+
+
+def has_reserve_link(frame, wait_ms: int = ELEMENT_WAIT_MS) -> bool:
+    """예약 버튼 클릭 결과(예약하기 링크 노출)가 반영됐는지 확인한다."""
+    return locator_attached(reserve_link_locator(frame), wait_ms)
+
+
+def has_reserve_calendar(frame, wait_ms: int = ELEMENT_WAIT_MS) -> bool:
+    """예약하기 링크 클릭 결과(예약 캘린더 노출)가 반영됐는지 확인한다."""
+    return locator_attached(frame.locator("table button"), wait_ms)
+
+
+def scan_calendar(page, label: str, wait_ms: int = ELEMENT_WAIT_MS) -> list[str]:
+    """예약 캘린더의 예약 가능 날짜를 프레임 재시도와 함께 읽는다."""
+
+    def step(frame):
+        locator_attached(frame.locator("table button"), wait_ms)
+        return scan_calendar_buttons(frame)
+
+    return run_with_frame_retry(page, step, label)
+
+
+def press_next_month(page, retries: int = FRAME_RETRIES, wait_ms: int = ELEMENT_WAIT_MS) -> bool:
+    """다음달 버튼이 활성이면 한 번만 누른다. 반환값: 눌렀으면 True."""
+    clicked = False
+    last_exc = None
+    for attempt in range(1, retries + 1):
+        try:
+            frame = wait_entry_frame(page)
+            if frame is None:
+                raise PlaywrightError("entryIframe을 찾지 못했습니다")
+
+            next_btn = frame.get_by_role("button", name="다음달")
+            if not locator_attached(next_btn, wait_ms):
+                return clicked
+            if next_btn.first.is_disabled():
+                return clicked
+            if clicked:
+                # 이미 눌렀다면 두 번 넘기지 않는다(한 달 건너뛰기 방지).
+                return True
+            clicked = True
+            next_btn.first.click(timeout=ENTER_TIMEOUT_MS)
+            return True
+        except PlaywrightError as exc:
+            if not is_transient_frame_error(exc):
+                raise
+            last_exc = exc
+            log_retry(attempt, retries, "다음달 버튼 클릭", exc)
+            if attempt < retries:
+                page.wait_for_timeout(FRAME_RETRY_DELAY_MS)
+
+    print(f"[실패] 다음달 버튼 클릭: {retries}회 재시도 후에도 누르지 못했습니다 ({short_error(last_exc)})")
+    raise last_exc
+
+
+# ---------------------------------------------------------------------------
+
 def main() -> int:
     test_notify = os.environ.get("TEST_NOTIFY", "").lower() == "true"
 
@@ -60,18 +285,12 @@ def main() -> int:
         page.goto(PLACE_URL, wait_until="domcontentloaded", timeout=30000)
 
         try:
-            page.wait_for_selector("iframe#entryIframe", timeout=15000)
+            page.wait_for_selector("iframe#entryIframe", timeout=ENTRY_FRAME_TIMEOUT_MS)
             page.wait_for_timeout(2000)
-        except Exception:
+        except PlaywrightError:
             pass
 
-        entry_frame = page.frame(name="entryIframe")
-        if entry_frame is None:
-            for frame in page.frames:
-                if "place.naver.com" in frame.url:
-                    entry_frame = frame
-                    break
-
+        entry_frame = wait_entry_frame(page)
         if entry_frame is None:
             frame_urls = [f.url for f in page.frames]
             print("장소 상세 iframe을 찾지 못했습니다. title=", page.title(), "frames=", frame_urls)
@@ -80,42 +299,41 @@ def main() -> int:
                 send_telegram(f"⚠️ 테스트 실패: iframe 미탐지 (title: {page.title()})")
             return 0
 
-        reserve_btn = entry_frame.get_by_role("button", name="예약", exact=True)
-        if reserve_btn.count() == 0:
+        if count_element(page, reserve_button_locator, "예약 버튼 확인") == 0:
             print("예약 버튼 없음 (전체 마감)")
             browser.close()
             if test_notify:
                 send_telegram("🧪 GitHub Actions 감시 테스트: 현재 예약 버튼 없음 (정상 동작 확인)")
             return 0
 
-        reserve_btn.first.click()
+        if not click_element(page, reserve_button_locator, "예약 버튼 클릭", done_check=has_reserve_link):
+            # 버튼이 사라졌다. 예약하기 링크 유무로 상태를 이어서 판단한다.
+            print("예약 버튼이 더 이상 보이지 않습니다. 예약하기 링크로 상태를 확인합니다.")
         page.wait_for_timeout(2500)
 
-        reserve_link = entry_frame.locator("a", has_text="예약하기")
-        if reserve_link.count() == 0:
+        if count_element(page, reserve_link_locator, "예약하기 링크 확인") == 0:
             print("예약하기 링크 없음 (전체 마감)")
             browser.close()
             if test_notify:
                 send_telegram("🧪 GitHub Actions 감시 테스트: 예약하기 링크 없음 (정상 동작 확인)")
             return 0
 
-        reserve_link.first.click()
+        if not click_element(page, reserve_link_locator, "예약하기 링크 클릭", done_check=has_reserve_calendar):
+            print("예약하기 링크가 더 이상 보이지 않습니다. 예약 캘린더로 상태를 확인합니다.")
         page.wait_for_timeout(2500)
 
         found = []
 
         # 이번 달 확인
-        dec_open = scan_calendar_buttons(entry_frame)
-        for d in dec_open:
+        this_month = scan_calendar(page, "이번달 캘린더 확인")
+        for d in this_month:
             found.append(f"이번달 {d}")
 
         # 다음 달 확인
-        next_btn = entry_frame.get_by_role("button", name="다음달")
-        if next_btn.count() > 0 and not next_btn.first.is_disabled():
-            next_btn.first.click()
+        if press_next_month(page):
             page.wait_for_timeout(1500)
-            jan_open = scan_calendar_buttons(entry_frame)
-            for d in jan_open:
+            next_month = scan_calendar(page, "다음달 캘린더 확인")
+            for d in next_month:
                 found.append(f"다음달 {d}")
 
         browser.close()
