@@ -715,6 +715,25 @@ def main() -> int:
             print("예약 버튼이 더 이상 보이지 않습니다. 예약하기 링크로 상태를 확인합니다.")
         page.wait_for_timeout(2500)
 
+        if not logged_in:
+            # 비로그인 상태에서는 달력을 읽을 수 없다. 다만 예약 버튼이 나타났거나
+            # 클릭이 로그인 화면으로 넘어갔다면 예약창(취소표 포함)이 열린 신호다.
+            login_url = find_login_redirect(context)
+            link_present = count_element(page, reserve_link_locator, "예약하기 링크 확인", wait_ms=3000) > 0
+            print(
+                "[로그인 필요] 비로그인 상태여서 예약 달력을 읽지 못합니다 "
+                f"(예약하기 링크: {'있음' if link_present else '없음'}, 로그인 리다이렉트: {login_url or '없음'})."
+            )
+            if link_present or login_url:
+                print("[확인] 예약창이 열린 것으로 보입니다. 날짜는 확인하지 못했습니다.")
+                send_telegram(
+                    "🔔 대추밭백한의원 예약창이 열린 것으로 보입니다!\n"
+                    "(감시 봇이 네이버 비로그인 상태라 날짜까지는 확인하지 못했습니다. 지금 직접 확인해 보세요.)\n"
+                    f"바로 예약하기: {PLACE_URL}"
+                )
+            browser.close()
+            return 0
+
         login_url = find_login_redirect(context)
         if login_url:
             report_login_needed("예약 버튼 클릭 후", login_url, test_notify)
