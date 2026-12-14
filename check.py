@@ -18,6 +18,7 @@ FRAME_RETRIES = 3
 FRAME_RETRY_DELAY_MS = 1800
 ENTRY_FRAME_TIMEOUT_MS = 15000
 ELEMENT_WAIT_MS = 5000
+PAGE_READY_TIMEOUT_MS = 25000
 ENTER_TIMEOUT_MS = 10000
 
 
@@ -110,6 +111,24 @@ def wait_entry_frame(page, timeout_ms: int = ENTRY_FRAME_TIMEOUT_MS):
         if time.monotonic() >= deadline:
             return None
         page.wait_for_timeout(300)
+
+
+def wait_frame_rendered(page, timeout_ms: int = PAGE_READY_TIMEOUT_MS):
+    """장소 상세 프레임이 실제로 그려질 때까지 기다린다.
+    프레임이 붙었어도 내용이 비어 있으면 '예약 버튼 없음(마감)'으로 잘못 읽을 수 있다.
+    그려지지 않으면 None을 돌려주고, 호출한 곳에서 마감으로 단정하지 않는다."""
+    deadline = time.monotonic() + timeout_ms / 1000
+    while True:
+        frame = wait_entry_frame(page, timeout_ms=ELEMENT_WAIT_MS)
+        if frame is not None:
+            try:
+                if frame.locator("button").count() > 0:
+                    return frame
+            except PlaywrightError:
+                pass
+        if time.monotonic() >= deadline:
+            return None
+        page.wait_for_timeout(500)
 
 
 def is_transient_frame_error(exc: BaseException) -> bool:
@@ -334,7 +353,15 @@ def main() -> int:
                 send_telegram(f"⚠️ 테스트 실패: iframe 미탐지 (title: {page.title()})")
             return 0
 
-        if count_element(page, reserve_button_locator, "예약 버튼 확인") == 0:
+        if wait_frame_rendered(page) is None:
+            print("장소 상세 페이지가 제때 그려지지 않았습니다. 마감으로 판정하지 않습니다.")
+            log_page_state(page)
+            browser.close()
+            if test_notify:
+                send_telegram(f"⚠️ 테스트 실패: 장소 페이지 렌더링 지연 (title: {page.title()})")
+            return 0
+
+        if count_element(page, reserve_button_locator, "예약 버튼 확인", wait_ms=ENTER_TIMEOUT_MS) == 0:
             print("예약 버튼 없음 (전체 마감)")
             log_page_state(page)
             browser.close()
