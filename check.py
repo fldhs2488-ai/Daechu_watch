@@ -5,6 +5,7 @@ import sys
 import time
 import urllib.parse
 import urllib.request
+from datetime import datetime, timezone
 
 from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import sync_playwright
@@ -29,6 +30,117 @@ PAGE_READY_TIMEOUT_MS = 25000
 RESERVE_WAIT_MS = 20000
 ENTER_TIMEOUT_MS = 10000
 CALENDAR_WAIT_MS = 20000
+
+# ---------------------------------------------------------------------------
+# 중복 알림 방지: 예약창 열림/닫힘 상태 유지
+# ---------------------------------------------------------------------------
+# 직전 실행의 판정을 .watch_state/state.json에 남기고, 워크플로우가 GitHub Actions
+# 캐시로 그 디렉터리를 다음 실행에 넘긴다. 예약창이 '닫힘 → 열림'으로 바뀔 때만
+# 텔레그램 알림을 보내고, 열림 상태가 이어지는 동안에는 다시 보내지 않는다.
+STATE_DIR = ".watch_state"
+STATE_PATH = os.path.join(STATE_DIR, "state.json")
+ALERT_SKIP_LOG = "[알림 생략] 이미 열림 상태가 유지되어 중복 알림을 보내지 않습니다"
+
+
+def _now_iso() -> str:
+    """상태 파일에 남길 현재 시각(Asia/Seoul, ISO 8601)."""
+    try:
+        from zoneinfo import ZoneInfo
+        tz = ZoneInfo("Asia/Seoul")
+    except Exception:  # tzdata가 없는 환경에서도 상태 기록은 계속되게 한다.
+        tz = timezone.utc
+    return datetime.now(tz).isoformat(timespec="seconds")
+
+
+def load_watch_state() -> dict:
+    """직전 실행의 상태 파일을 읽는다. 없거나 망가졌으면 '닫힘'에서 시작한다."""
+    try:
+        with open(STATE_PATH, "r", encoding="utf-8") as fp:
+            data = json.load(fp)
+    except FileNotFoundError:
+        print(f"[상태] 이전 상태 파일이 없습니다({STATE_PATH}). '닫힘' 상태에서 시작합니다.")
+        return {"open": False}
+    except (OSError, ValueError) as exc:
+        print(f"[상태] 상태 파일을 읽지 못했습니다({short_error(exc)}). '닫힘' 상태에서 시작합니다.")
+        return {"open": False}
+
+    if isinstance(data, dict) and isinstance(data.get("open"), bool):
+        return data
+    print("[상태] 상태 파일 형식이 올바르지 않아 '닫힘' 상태에서 시작합니다.")
+    return {"open": False}
+
+
+def save_watch_state(is_open: bool) -> None:
+    """이번 판정을 상태 파일에 남긴다. Actions 캐시가 이 디렉터리를 다음 실행으로 넘긴다."""
+    payload = {"open": bool(is_open), "updated_at": _now_iso()}
+    try:
+        os.makedirs(STATE_DIR, exist_ok=True)
+        with open(STATE_PATH, "w", encoding="utf-8") as fp:
+            json.dump(payload, fp, ensure_ascii=False)
+            fp.write("\n")
+        print(f"[상태] 저장: open={payload['open']} updated_at={payload['updated_at']}")
+    except OSError as exc:
+        # 상태를 남기지 못하면 다음 실행이 같은 알림을 또 보낼 수 있다. 그래도 감시는 계속한다.
+        print(f"[상태] 상태 파일을 쓰지 못했습니다: {short_error(exc)}")
+
+
+def judge_reservation_open(logged_in: bool, found, link_present: bool = False,
+                           login_url: str = "") -> bool:
+    """관찰한 증거만으로 예약창 열림 여부를 판정한다(판정 보류는 다루지 않는다).
+
+    - 로그인 상태: 달력에 예약 가능한 날짜(found)가 하나라도 있으면 열림.
+    - 비로그인 상태: 달력을 읽을 수 없으므로 예약하기 링크가 보이거나 로그인 화면으로
+      넘어갔다면 예약창이 열린 신호로 본다.
+    판정을 보류해야 하는 경우(로그인 확인 실패, 페이지 렌더링 오류 등)는 이 함수를 쓰지 않고
+    finish_watch_run(state, None, ...)으로 이전 상태를 그대로 둔다."""
+    if logged_in:
+        return bool(found)
+    return bool(link_present or login_url)
+
+
+def finish_watch_run(state: dict, is_open, reason: str, open_message: str = "",
+                     test_message: str = "", test_notify: bool = False) -> int:
+    """이번 실행의 판정을 상태에 반영하고, '닫힘 → 열림'으로 바뀔 때만 알림을 보낸다.
+
+    is_open: True(열림) / False(닫힘) / None(판정 보류 — 이전 상태를 그대로 유지)
+    반환: 종료 코드(항상 0).
+    """
+    was_open = state.get("open") is True
+
+    if is_open is None:
+        print(
+            f"[상태] 판정 보류({reason}): 이전 상태({'열림' if was_open else '닫힘'})를 그대로 유지합니다."
+        )
+        if test_notify and test_message:
+            send_telegram(test_message)
+        return 0
+
+    is_open = bool(is_open)
+
+    if is_open and not was_open:
+        print(f"[알림] 예약창이 닫힘 → 열림으로 바뀌었습니다({reason}). 텔레그램 알림을 보냅니다.")
+        if open_message:
+            print(open_message)
+            send_telegram(open_message)
+    elif is_open and was_open:
+        print(ALERT_SKIP_LOG)
+    elif not is_open and was_open:
+        print(
+            f"[상태] 예약창이 열림 → 닫힘으로 바뀌었습니다({reason}). 알림은 보내지 않고, "
+            "다시 열릴 때 알립니다."
+        )
+    else:
+        print(f"[상태] 예약창 닫힘 유지({reason}). 알림 없음.")
+
+    if test_notify:
+        # 테스트 실행은 실제 상태를 덮어쓰지 않는다(상태와 무관하게 테스트 알림만 보낸다).
+        print("[상태] TEST_NOTIFY=true 실행이므로 상태 파일을 덮어쓰지 않습니다.")
+        if test_message:
+            send_telegram(test_message)
+        return 0
+
+    save_watch_state(is_open)
+    return 0
 
 
 def send_telegram(text: str) -> None:
@@ -628,6 +740,13 @@ def log_page_state(page, context=None) -> None:
 def main() -> int:
     test_notify = os.environ.get("TEST_NOTIFY", "").lower() == "true"
 
+    # 직전 실행의 판정(예약창 열림/닫힘)을 먼저 읽는다. 이번에 새로 열렸을 때만 알림을 보낸다.
+    state = load_watch_state()
+    print(
+        f"[상태] 직전 판정: {'열림' if state.get('open') is True else '닫힘'} "
+        f"(updated_at: {state.get('updated_at', '기록 없음')})"
+    )
+
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
         context = browser.new_context(
@@ -645,6 +764,8 @@ def main() -> int:
 
         login_state = check_login_state(context)
         logged_in = login_state.startswith("로그인됨")
+        # 로그인 여부 자체를 확인하지 못한 경우(프로브 오류). 이런 실행은 '닫힘'을 단정하지 않는다.
+        login_unknown = login_state == "판단 보류" or login_state.startswith("확인 실패")
         print(f"[로그인 상태] 네이버 세션: {login_state}")
         if not logged_in:
             report_login_needed("로그인 상태 확인", login_state, test_notify, injected)
@@ -660,7 +781,7 @@ def main() -> int:
         if login_url:
             report_login_needed("장소 페이지 진입", login_url, test_notify, injected)
             browser.close()
-            return 0
+            return finish_watch_run(state, None, "장소 페이지가 로그인 화면으로 넘어감")
 
         try:
             page.wait_for_selector("iframe#entryIframe", timeout=ENTRY_FRAME_TIMEOUT_MS)
@@ -675,10 +796,16 @@ def main() -> int:
             login_url = find_login_redirect(context)
             if login_url:
                 report_login_needed("장소 상세 iframe 진입", login_url, test_notify)
+            try:
+                page_title = page.title()
+            except PlaywrightError:
+                page_title = "?"
             browser.close()
-            if test_notify and not login_url:
-                send_telegram(f"⚠️ 테스트 실패: iframe 미탐지 (title: {page.title()})")
-            return 0
+            return finish_watch_run(
+                state, None, "장소 상세 iframe을 찾지 못함",
+                test_message="" if login_url else f"⚠️ 테스트 실패: iframe 미탐지 (title: {page_title})",
+                test_notify=test_notify,
+            )
 
         if wait_frame_rendered(page) is None:
             print("장소 상세 페이지가 제때 그려지지 않았습니다. 마감으로 판정하지 않습니다.")
@@ -686,10 +813,16 @@ def main() -> int:
             login_url = find_login_redirect(context)
             if login_url:
                 report_login_needed("장소 상세 페이지 렌더링", login_url, test_notify)
+            try:
+                page_title = page.title()
+            except PlaywrightError:
+                page_title = "?"
             browser.close()
-            if test_notify and not login_url:
-                send_telegram(f"⚠️ 테스트 실패: 장소 페이지 렌더링 지연 (title: {page.title()})")
-            return 0
+            return finish_watch_run(
+                state, None, "장소 상세 페이지 렌더링 지연",
+                test_message="" if login_url else f"⚠️ 테스트 실패: 장소 페이지 렌더링 지연 (title: {page_title})",
+                test_notify=test_notify,
+            )
 
         if count_element(page, reserve_button_locator, "예약 버튼 확인", wait_ms=RESERVE_WAIT_MS) == 0:
             if logged_in:
@@ -697,18 +830,34 @@ def main() -> int:
             else:
                 print(
                     "[로그인 필요] 예약 버튼도 없고 네이버 세션도 비로그인 상태입니다. "
-                    "예약창이 열린 것인지 마감인지 이번 실행으로는 판정하지 않습니다."
+                    "예약창이 열린 신호가 없어 '닫힘'으로 기록하되, 날짜 확인은 로그인 후에만 가능합니다."
                 )
             log_page_state(page, context)
             login_url = find_login_redirect(context)
             if login_url:
                 report_login_needed("예약 버튼 확인", login_url, test_notify)
                 browser.close()
-                return 0
+                return finish_watch_run(state, None, "예약 버튼 확인 중 로그인 화면으로 넘어감")
             browser.close()
-            if test_notify:
-                send_telegram("🧪 GitHub Actions 감시 테스트: 현재 예약 버튼 없음 (정상 동작 확인)")
-            return 0
+            if logged_in:
+                # 로그인 상태에서 예약 버튼이 없다 = 예약창이 닫혀 있다는 확실한 신호.
+                return finish_watch_run(
+                    state, False, "로그인 상태에서 예약 버튼 없음",
+                    test_message="🧪 GitHub Actions 감시 테스트: 현재 예약 버튼 없음 (정상 동작 확인)",
+                    test_notify=test_notify,
+                )
+            if login_unknown:
+                # 로그인 확인 자체가 실패했으면 화면을 믿고 '닫힘'을 남기지 않는다.
+                return finish_watch_run(
+                    state, None, "로그인 확인 실패 + 예약 버튼 없음",
+                    test_message="🧪 GitHub Actions 감시 테스트: 현재 예약 버튼 없음 (정상 동작 확인)",
+                    test_notify=test_notify,
+                )
+            return finish_watch_run(
+                state, False, "비로그인 상태에서 예약 버튼 없음",
+                test_message="🧪 GitHub Actions 감시 테스트: 현재 예약 버튼 없음 (정상 동작 확인)",
+                test_notify=test_notify,
+            )
 
         if not click_element(page, reserve_button_locator, "예약 버튼 클릭", done_check=has_reserve_link):
             # 버튼이 사라졌다. 예약하기 링크 유무로 상태를 이어서 판단한다.
@@ -724,21 +873,28 @@ def main() -> int:
                 "[로그인 필요] 비로그인 상태여서 예약 달력을 읽지 못합니다 "
                 f"(예약하기 링크: {'있음' if link_present else '없음'}, 로그인 리다이렉트: {login_url or '없음'})."
             )
-            if link_present or login_url:
+            is_open = judge_reservation_open(
+                logged_in=False, found=[], link_present=link_present, login_url=login_url
+            )
+            browser.close()
+            if is_open:
                 print("[확인] 예약창이 열린 것으로 보입니다. 날짜는 확인하지 못했습니다.")
-                send_telegram(
+                msg = (
                     "🔔 대추밭백한의원 예약창이 열린 것으로 보입니다!\n"
                     "(감시 봇이 네이버 비로그인 상태라 날짜까지는 확인하지 못했습니다. 지금 직접 확인해 보세요.)\n"
                     f"바로 예약하기: {PLACE_URL}"
                 )
-            browser.close()
-            return 0
+                return finish_watch_run(
+                    state, True, "비로그인 상태에서 예약창 열림 신호(예약하기 링크/로그인 리다이렉트)",
+                    open_message=msg, test_notify=test_notify,
+                )
+            return finish_watch_run(state, False, "비로그인 상태에서 예약창 열림 신호 없음", test_notify=test_notify)
 
         login_url = find_login_redirect(context)
         if login_url:
             report_login_needed("예약 버튼 클릭 후", login_url, test_notify)
             browser.close()
-            return 0
+            return finish_watch_run(state, None, "예약 버튼 클릭 후 로그인 화면으로 넘어감")
 
         if count_element(page, reserve_link_locator, "예약하기 링크 확인") == 0:
             if logged_in:
@@ -747,9 +903,17 @@ def main() -> int:
                 print("예약하기 링크 없음 (비로그인 상태여서 마감으로 단정하지 않음)")
             log_page_state(page, context)
             browser.close()
-            if test_notify:
-                send_telegram("🧪 GitHub Actions 감시 테스트: 예약하기 링크 없음 (정상 동작 확인)")
-            return 0
+            if logged_in:
+                return finish_watch_run(
+                    state, False, "예약하기 링크 없음",
+                    test_message="🧪 GitHub Actions 감시 테스트: 예약하기 링크 없음 (정상 동작 확인)",
+                    test_notify=test_notify,
+                )
+            return finish_watch_run(
+                state, None, "비로그인 상태에서 예약하기 링크 없음",
+                test_message="🧪 GitHub Actions 감시 테스트: 예약하기 링크 없음 (정상 동작 확인)",
+                test_notify=test_notify,
+            )
 
         pages_before = list(context.pages)
         if not click_element(page, reserve_link_locator, "예약하기 링크 클릭", done_check=has_reserve_calendar):
@@ -760,7 +924,7 @@ def main() -> int:
         if login_url:
             report_login_needed("예약하기 링크 클릭 후", login_url, test_notify)
             browser.close()
-            return 0
+            return finish_watch_run(state, None, "예약하기 링크 클릭 후 로그인 화면으로 넘어감")
 
         # 예약하기가 새 탭(booking.naver.com)을 열 수도, 장소 상세 프레임 안에서
         # 달력을 열 수도 있다. 달력 칸이 실제로 있는 쪽을 대상으로 삼는다.
@@ -770,14 +934,16 @@ def main() -> int:
             if login_url:
                 report_login_needed("예약 달력 열기", login_url, test_notify)
                 browser.close()
-                return 0
+                return finish_watch_run(state, None, "예약 달력을 여는 중 로그인 화면으로 넘어감")
             opened = [host_path(pg.url) for pg in context.pages if pg not in pages_before]
             print("예약 달력을 찾지 못했습니다. 마감으로 판정하지 않습니다.", "새 탭:", opened)
             log_page_state(page, context)
             browser.close()
-            if test_notify:
-                send_telegram("⚠️ 대추밭 감시 테스트: 예약 달력을 열지 못했습니다 (마감 판정 안 함)")
-            return 0
+            return finish_watch_run(
+                state, None, "예약 달력을 열지 못함",
+                test_message="⚠️ 대추밭 감시 테스트: 예약 달력을 열지 못했습니다 (마감 판정 안 함)",
+                test_notify=test_notify,
+            )
 
         print(f"[달력] 달력을 읽을 대상: {target_label}")
         if target_label.startswith("예약 페이지"):
@@ -819,20 +985,25 @@ def main() -> int:
 
         browser.close()
 
-    if found:
+    is_open = judge_reservation_open(logged_in=True, found=found)
+    if is_open:
         msg = (
             "🚨 경주 대추밭백한의원 취소표 오픈!\n"
             f"예약 가능 날짜: {', '.join(found)}\n"
             f"바로 예약하기: {PLACE_URL}"
         )
-        print(msg)
-        send_telegram(msg)
+        reason = f"로그인 상태에서 달력 확인 ({len(found)}건 예약 가능)"
     else:
         print("이번달·다음달 전 날짜 마감/휴무")
-        if test_notify:
-            send_telegram("🧪 GitHub Actions 감시 테스트: 전 날짜 마감 확인 완료! (정상 동작 중)")
+        msg = ""
+        reason = "로그인 상태에서 달력 확인 (전 날짜 마감/휴무)"
 
-    return 0
+    return finish_watch_run(
+        state, is_open, reason,
+        open_message=msg,
+        test_message="🧪 GitHub Actions 감시 테스트: 전 날짜 마감 확인 완료! (정상 동작 중)",
+        test_notify=test_notify,
+    )
 
 
 if __name__ == "__main__":
