@@ -65,6 +65,30 @@ JAN = date(2027, 1, 1)
 JAN_END = date(2027, 1, 31)
 
 
+def utc_slot(stamp: str, bookable: bool, holiday: bool = False, stock: int = 1,
+             booked: int = 0) -> dict:
+    """실제 API처럼 UTC 문자열(`2026-12-17T06:00:00Z`)을 그대로 쓰는 슬롯 대역."""
+    entry = slot(stamp[:10], bookable, holiday=holiday, stock=stock, booked=booked)
+    entry["unitStartDateTime"] = stamp
+    return entry
+
+
+def body_of(entries) -> str:
+    return json.dumps({"data": {"schedule": {"bizItemSchedule": {"hourly": entries}}}})
+
+
+def closed_days(start: date, end: date, skip=()) -> list:
+    """범위의 날짜를 모두 마감으로 채운다(시간대 테스트에서 그 날짜만 따로 채우고 싶을 때)."""
+    skip = set(skip)
+    entries = []
+    day = start
+    while day <= end:
+        if day.isoformat() not in skip:
+            entries.append(slot(day.isoformat(), False, booked=1))
+        day += timedelta(days=1)
+    return entries
+
+
 # ---------------------------------------------------------------------------
 # 예약창(플레이스 홈) 판별 테스트용 대역
 # ---------------------------------------------------------------------------
@@ -291,6 +315,86 @@ class ParseTests(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
+# 빈 시간대(KST HH:MM) 표시
+# ---------------------------------------------------------------------------
+class SlotTimeTests(unittest.TestCase):
+    def test_utc_stamp_is_converted_to_kst(self):
+        # 실제 응답(2026-12-15)의 2026-12-17 오후 3시 슬롯: unitStartDateTime은 UTC 06:00Z.
+        when = check.slot_datetime("2026-12-17T06:00:00Z")
+        self.assertEqual(when.strftime("%Y-%m-%d %H:%M"), "2026-12-17 15:00")
+        self.assertEqual(when.utcoffset(), timedelta(hours=9))
+
+    def test_midnight_utc_belongs_to_next_kst_date(self):
+        # 2026-12-16T15:00:00Z = 2026-12-17 00:00 KST.
+        when = check.slot_datetime("2026-12-16T15:00:00Z")
+        self.assertEqual(when.strftime("%Y-%m-%d %H:%M"), "2026-12-17 00:00")
+
+    def test_offset_and_naive_stamps(self):
+        self.assertEqual(check.slot_datetime("2026-12-17T06:00:00+00:00").strftime("%H:%M"),
+                         "15:00")
+        self.assertEqual(check.slot_datetime("2026-12-17T15:00:00+09:00").strftime("%H:%M"),
+                         "15:00")
+        # 시간대 표기가 없는 값은 이미 한국시간으로 찍힌 응답으로 본다.
+        self.assertEqual(check.slot_datetime("2026-12-17T15:00:00").strftime("%H:%M"), "15:00")
+
+    def test_unreadable_stamp_is_skipped(self):
+        for bad in (None, 123, "", "   ", "언젠가", "2026-13-01T00:00:00Z"):
+            self.assertIsNone(check.slot_datetime(bad))
+        entries = closed_days(DEC, JAN_END, skip=("2026-12-17",))
+        entries.append({"unitStartDateTime": "언젠가", "unitStock": 1})
+        parsed = check.parse_schedule(body_of(entries), DEC, JAN_END)
+        self.assertEqual(parsed["available"], [])
+
+    def test_parse_collects_sorted_kst_slot_times(self):
+        entries = closed_days(DEC, JAN_END, skip=("2026-12-17",))
+        entries.append(utc_slot("2026-12-17T06:00:00Z", True))            # 15:00
+        entries.append(utc_slot("2026-12-17T01:30:00Z", True))            # 10:30
+        entries.append(utc_slot("2026-12-17T02:00:00Z", False, booked=4))  # 11:00 마감
+        parsed = check.parse_schedule(body_of(entries), DEC, JAN_END)
+        self.assertEqual(parsed["available"], ["2026-12-17"])
+        # 정렬되고, 마감된 시간대는 빠진다.
+        self.assertEqual(parsed["slot_times"]["2026-12-17"], ["10:30", "15:00"])
+
+    def test_duplicate_slot_times_are_merged(self):
+        entries = closed_days(DEC, JAN_END, skip=("2026-12-17",))
+        entries.append(utc_slot("2026-12-17T06:00:00Z", True))
+        entries.append(utc_slot("2026-12-17T06:00:00Z", True))
+        parsed = check.parse_schedule(body_of(entries), DEC, JAN_END)
+        self.assertEqual(parsed["slot_times"]["2026-12-17"], ["15:00"])
+
+    def test_slot_times_follow_kst_date(self):
+        entries = closed_days(DEC, JAN_END, skip=("2026-12-17",))
+        entries.append(utc_slot("2026-12-16T15:00:00Z", True))  # 12-17 00:00 KST
+        parsed = check.parse_schedule(body_of(entries), DEC, JAN_END)
+        self.assertEqual(parsed["available"], ["2026-12-17"])
+        self.assertEqual(parsed["slot_times"]["2026-12-17"], ["00:00"])
+
+    def test_today_cutoff_uses_kst(self):
+        now = datetime(2026, 12, 15, 10, 0, 0)  # 오늘 10:00 KST
+        entries = closed_days(DEC, JAN_END, skip=("2026-12-15",))
+        entries.append(utc_slot("2026-12-15T06:00:00Z", True))  # 15:00 → 아직 남음
+        parsed = check.parse_schedule(body_of(entries), DEC, JAN_END,
+                                      min_day=date(2026, 12, 15), now=now)
+        self.assertEqual(parsed["available"], ["2026-12-15"])
+        self.assertEqual(parsed["slot_times"]["2026-12-15"], ["15:00"])
+
+        entries = closed_days(DEC, JAN_END, skip=("2026-12-15",))
+        entries.append(utc_slot("2026-12-15T00:00:00Z", True))  # 09:00 → 지난 시간
+        parsed = check.parse_schedule(body_of(entries), DEC, JAN_END,
+                                      min_day=date(2026, 12, 15), now=now)
+        self.assertEqual(parsed["available"], [])
+        self.assertEqual(parsed["slot_times"].get("2026-12-15"), None)
+
+    def test_date_times_label_forms(self):
+        self.assertEqual(check.date_times_label("2026-12-17", ["15:00"]),
+                         "2026-12-17 (목) · 15:00")
+        self.assertEqual(check.date_times_label("2026-12-17", ["10:30", "15:00"]),
+                         "2026-12-17 (목) · 10:30, 15:00")
+        self.assertEqual(check.date_times_label("2026-12-17"), "2026-12-17 (목)")
+        self.assertEqual(check.date_times_label("2026-12-17", []), "2026-12-17 (목)")
+
+
+# ---------------------------------------------------------------------------
 # 예약창(플레이스 홈) 상태 판별
 # ---------------------------------------------------------------------------
 class PageStatusParseTests(unittest.TestCase):
@@ -460,6 +564,33 @@ class OpenMessageTests(unittest.TestCase):
         days = [f"2027-01-{day:02d}" for day in range(1, 13)]
         text = check.build_open_message(days, self.AT, check.STATUS_OPEN)
         self.assertIn("외 2건", text)
+
+    def test_date_line_carries_empty_time_slot(self):
+        text = check.build_open_message(["2026-12-17"], self.AT, check.STATUS_OPEN,
+                                        {"2026-12-17": ["15:00"]})
+        self.assertIn("• 2026-12-17 (목) · 15:00", text)
+
+    def test_multiple_slot_times_are_listed_in_order(self):
+        text = check.build_open_message(["2026-12-17"], self.AT, check.STATUS_OPEN,
+                                        {"2026-12-17": ["10:30", "15:00"]})
+        self.assertIn("• 2026-12-17 (목) · 10:30, 15:00", text)
+
+    def test_each_date_gets_its_own_slot_times(self):
+        text = check.build_open_message(["2026-12-17", "2026-12-20"], self.AT,
+                                        check.STATUS_OPEN,
+                                        {"2026-12-17": ["15:00"],
+                                         "2026-12-20": ["09:30", "10:00"]})
+        self.assertIn("• 2026-12-17 (목) · 15:00", text)
+        self.assertIn("• 2026-12-20 (일) · 09:30, 10:00", text)
+
+    def test_date_line_without_times_stays_plain(self):
+        text = check.build_open_message(["2026-12-17"], self.AT, check.STATUS_OPEN)
+        date_lines = [line for line in text.splitlines() if line.startswith("• ")]
+        self.assertEqual(date_lines, ["• 2026-12-17 (목)"])
+        # 시간대 정보가 없는 날짜는 길이 차이로만 표현된다.
+        text_none = check.build_open_message(["2026-12-17"], self.AT, check.STATUS_OPEN,
+                                             {"2026-12-20": ["15:00"]})
+        self.assertIn("• 2026-12-17 (목)\n", text_none)
 
 
 # ---------------------------------------------------------------------------
@@ -691,6 +822,36 @@ class WatchTests(StateDirMixin, unittest.TestCase):
                                     page_status_result={"status": "weird"})
         self.assertEqual(len(sent), 1)
         self.assertIn(check.STATUS_LABELS[check.STATUS_UNKNOWN], sent[0])
+
+
+class WatchSlotTimeTests(StateDirMixin, unittest.TestCase):
+    """알림·로그에 빈 시간대가 같이 찍히는지(한 번의 조회로)."""
+    TODAY = date(2026, 12, 15)
+    NOW = datetime(2026, 12, 15, 8, 0, 0)
+
+    def test_alert_and_logs_carry_slot_times_without_extra_requests(self):
+        start, end = check.watch_window(self.TODAY)
+        entries = closed_days(start, end, skip=("2027-01-14",))
+        entries.append(utc_slot("2027-01-14T06:00:00Z", True))  # 15:00 KST
+        fetches = []
+        sent = []
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            check.run_watch(
+                {"available_dates": []}, False,
+                fetch=lambda s, e: (fetches.append((s, e)), body_of(entries))[1],
+                notify=sent.append, today=self.TODAY, now=self.NOW,
+                sleep=lambda seconds: None,
+                page_status=lambda: {"status": check.STATUS_OPEN, "reason": "테스트"},
+            )
+        self.assertEqual(len(fetches), 1)  # 추가 네트워크 요청 없음
+        self.assertEqual(len(sent), 1)
+        self.assertIn("• 2027-01-14 (목) · 15:00", sent[0])
+        self.assertIn("?startDate=2027-01-14", sent[0])
+        log = buf.getvalue()
+        self.assertIn("[파싱] 예약 가능 날짜: 2027-01-14 (목) · 15:00", log)
+        self.assertIn("[알림] 새로 열린 날짜 1건: 2027-01-14 (목) · 15:00", log)
+        self.assertEqual(self.read_state()["available_dates"], ["2027-01-14"])
 
 
 # ---------------------------------------------------------------------------

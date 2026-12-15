@@ -43,6 +43,10 @@
 `SLOT_OFFSET`이 없으면 정렬 없이 바로 조회한다(기존 동작). TEST_NOTIFY=true도 대기 없이
 즉시 조회한다.
 
+알림과 로그에는 그 날짜에 실제로 비어 있는 시간대까지 같이 적는다(`• 2026-12-17 (목) · 15:00`).
+시간대는 이미 받아둔 달력 응답에서 꺼내므로 추가 요청이 늘지 않는다. 응답의 슬롯 시각은
+UTC(`2026-12-17T06:00:00Z`)로 오기 때문에 한국시간(`15:00`)으로 바꿔 쓴다.
+
 watch.yml과의 호환
 ------------------
 `python check.py` + 환경변수(TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, TEST_NOTIFY, SLOT_OFFSET)와
@@ -223,6 +227,34 @@ def short_error(exc: BaseException) -> str:
     return lines[0] if lines else exc.__class__.__name__
 
 
+# 달력 API는 슬롯 시작 시각을 UTC(`2026-12-17T06:00:00Z`)로 내려준다(2026-12-15 실제 응답 확인).
+# 사람이 읽는 알림·로그는 한국시간(+09:00)으로 적는다.
+KST = timezone(timedelta(hours=9), "KST")
+
+
+def slot_datetime(stamp):
+    """`unitStartDateTime`을 한국시간(+09:00) aware datetime으로 바꾼다.
+
+    해석할 수 없는 값이면 None을 돌려주고, 그 슬롯은 건너뛴다.
+    UTC(`...Z`)와 오프셋 표기는 그대로 변환하고, 시간대 표기가 아예 없는 값(테스트 대역처럼
+    한국시간으로 찍힌 응답)은 이미 한국시간이라고 본다.
+    """
+    if not isinstance(stamp, str):
+        return None
+    text = stamp.strip()
+    if not text:
+        return None
+    if text[-1] in ("Z", "z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=KST)
+    return parsed.astimezone(KST)
+
+
 # ---------------------------------------------------------------------------
 # 슬롯 정렬 (SLOT_OFFSET)
 # ---------------------------------------------------------------------------
@@ -332,6 +364,13 @@ def date_label(day_iso: str) -> str:
     except ValueError:
         return day_iso
     return f"{day_iso} ({WEEKDAY_KR[d.weekday()]})"
+
+
+def date_times_label(day_iso: str, times=None) -> str:
+    """'2026-12-17' + ['15:00'] → '2026-12-17 (목) · 15:00'. 시간대가 없으면 날짜만."""
+    label = date_label(day_iso)
+    times = [item for item in (times or []) if item]
+    return f"{label} · {', '.join(times)}" if times else label
 
 
 def date_link(day_iso: str) -> str:
@@ -515,10 +554,14 @@ def parse_schedule(body: str, start: date, end: date, min_day=None, now=None) ->
       "available": ["YYYY-MM-DD", ...],   # 실제 예약 가능한 날짜(오름차순)
       "past_bookable": [...],              # 과거라서 제외한 날짜(로그·검증용)
       "seen": {date: {"bookable": n, "closed": n, "holiday": bool}},
+      "slot_times": {date: ["HH:MM", ...]},  # 예약 가능한 날짜별 빈 시간대(한국시간)
       "dates_with_data": int,
       "per_month": {"YYYY-MM": n},
       "holiday_bookable": [...],
     }
+    날짜·시각은 API가 내려준 UTC(`...Z`)를 한국시간으로 바꿔 쓴다. 시간대(`slot_times`)는
+    이미 받아둔 응답에서 꺼내므로 추가 요청이 늘지 않는다(2026-12-16 사용자 승인: “시간이
+    늘지 않는다면”).
     응답이 오류·구조 변경 등으로 신뢰할 수 없으면 CalendarParseError를 올린다.
     """
     min_key = min_day.isoformat() if isinstance(min_day, date) else (min_day or None)
@@ -556,34 +599,30 @@ def parse_schedule(body: str, start: date, end: date, min_day=None, now=None) ->
     available = []
     past_bookable = []
     holiday_bookable = []
+    slot_times = {}
     for entry in hourly:
         if not isinstance(entry, dict):
             continue
-        stamp = entry.get("unitStartDateTime")
-        if not isinstance(stamp, str) or len(stamp) < 10:
+        when = slot_datetime(entry.get("unitStartDateTime"))
+        if when is None:
             continue
-        day = stamp[:10]
-        try:
-            day_date = datetime.strptime(day, "%Y-%m-%d").date()
-        except ValueError:
-            continue
+        # 슬롯 시각은 UTC로 내려오므로 한국시간으로 바꾼 뒤 날짜·시각을 함께 쓴다.
+        day_date = when.date()
         if day_date < start or day_date > end:
             continue
+        day = day_date.isoformat()
 
         bucket = seen.setdefault(day, {"bookable": 0, "closed": 0, "holiday": False})
         if entry.get("isHoliday"):
             bucket["holiday"] = True
         if slot_bookable(entry) and cutoff is not None and day == cutoff.date().isoformat():
             # 오늘 슬롯: 시작 시각이 지났거나 임박했으면 예약 대상이 아니다.
-            try:
-                slot_at = datetime.strptime(stamp[:19], "%Y-%m-%dT%H:%M:%S")
-            except ValueError:
-                slot_at = None
-            if slot_at is not None and slot_at <= cutoff:
+            if when.replace(tzinfo=None) <= cutoff:
                 bucket["closed"] += 1
                 continue
         if slot_bookable(entry):
             bucket["bookable"] += 1
+            slot_times.setdefault(day, set()).add(when.strftime("%H:%M"))
             if min_key and day < min_key:
                 if day not in past_bookable:
                     past_bookable.append(day)
@@ -602,6 +641,7 @@ def parse_schedule(body: str, start: date, end: date, min_day=None, now=None) ->
         "available": sorted(available),
         "past_bookable": sorted(past_bookable),
         "seen": seen,
+        "slot_times": {day: sorted(times) for day, times in sorted(slot_times.items())},
         "dates_with_data": len(seen),
         "per_month": per_month,
         "holiday_bookable": sorted(holiday_bookable),
@@ -648,20 +688,25 @@ def send_telegram(text: str) -> bool:
 
 
 def build_open_message(new_dates: list, detected_at: str,
-                       page_status: str = STATUS_UNKNOWN) -> str:
+                       page_status: str = STATUS_UNKNOWN, slot_times=None) -> str:
     """새로 열린 날짜 알림.
 
     상단에 예약창(페이지) 열림/닫힘 상태를 적고, 링크를 세 가지로 병기한다.
     딥링크(?startDate=)가 에러 화면을 띄울 때를 대비해 기본 상품 페이지와 모바일 홈을 함께
     넣는다.
+
+    slot_times: {날짜: ["HH:MM", ...]} — 그 날짜에 실제로 비어 있는 시간대(한국시간).
+    날짜 줄을 `• 2026-12-17 (목) · 15:00`처럼 적어, 달력에서 어느 시간을 눌러야 하는지
+    바로 알 수 있게 한다(여러 개면 `10:30, 15:00`).
     """
     ordered = sorted(new_dates)
+    times_by_day = slot_times or {}
     status = page_status if page_status in STATUS_LABELS else STATUS_UNKNOWN
     link_day = ordered[0] if ordered else None
     lines = [f"🔔 대추밭백한의원 예약 가능 날짜가 새로 열렸습니다 ({len(ordered)}건)"]
     lines.append(STATUS_LABELS[status])
     for day in ordered[:10]:
-        lines.append(f"• {date_label(day)}")
+        lines.append(f"• {date_times_label(day, times_by_day.get(day))}")
     if len(ordered) > 10:
         lines.append(f"• 외 {len(ordered) - 10}건")
     if link_day:
@@ -881,7 +926,13 @@ def log_parse_summary(parsed: dict) -> None:
             f"{', '.join(parsed['past_bookable'])}"
         )
     if parsed["available"]:
-        print(f"[파싱] 예약 가능 날짜: {', '.join(parsed['available'])}")
+        times_by_day = parsed.get("slot_times") or {}
+        print(
+            "[파싱] 예약 가능 날짜: "
+            + ", ".join(
+                date_times_label(day, times_by_day.get(day)) for day in parsed["available"]
+            )
+        )
     if parsed["holiday_bookable"]:
         print(f"[경고] 휴무 표시가 있는데 예약 가능으로 보이는 날짜: {', '.join(parsed['holiday_bookable'])}")
 
@@ -1044,8 +1095,13 @@ def run_watch(state: dict, test_notify: bool, fetch=fetch_calendar,
                 print(
                     f"[예약창] 상태 {info['status']} ({info['reason'] or '근거 없음'})"
                 )
-                message = build_open_message(fresh, now_iso(), info["status"])
-                print(f"[알림] 새로 열린 날짜 {len(fresh)}건: {', '.join(fresh)}")
+                message = build_open_message(fresh, now_iso(), info["status"],
+                                             parsed.get("slot_times"))
+                times_by_day = parsed.get("slot_times") or {}
+                print(
+                    f"[알림] 새로 열린 날짜 {len(fresh)}건: "
+                    + ", ".join(date_times_label(day, times_by_day.get(day)) for day in fresh)
+                )
                 print(message)
                 notify(message)
                 save_watch_state({
