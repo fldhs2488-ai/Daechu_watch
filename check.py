@@ -16,6 +16,14 @@
   '판정 보류'로 처리하고 상태 파일을 덮어쓰지 않는다(오탐·상태 손상 방지).
 - TEST_NOTIFY=true 실행은 테스트 메시지만 보내고 상태 파일은 건드리지 않는다.
 
+예약창(페이지) 상태
+-------------------
+슬롯 잔여와 별개로 예약 페이지 자체가 닫혀 있으면(업체 마감·매진으로 인한 "운영하지 않는
+예약 페이지입니다") 사용자가 링크로 들어가도 예약할 수 없다. 그래서 **새 날짜 알림을 보내기
+직전에만** 상품 페이지 HTML을 1회 조회(타임아웃 4초)해 열림/닫힘/확인 불가를 판별하고,
+알림 상단에 그 상태와 우회 링크(기본 상품·모바일 홈)를 함께 적는다. 이 조회는 평소 감시
+간격·호출량을 늘리지 않으며, 실패해도 알림 자체는 반드시 발송된다.
+
 슬롯 정렬(SLOT_OFFSET)
 ----------------------
 러너 여러 개를 병렬로 띄워 조회 간격을 좁힐 때, 각 러너의 첫 조회 시각을 벽시계 초로
@@ -50,6 +58,46 @@ BIZ_ITEM_ID = "6566444"
 CALENDAR_URL = "https://m.booking.naver.com/booking/13/bizes/1359557/items/6566444"
 PLACE_MOBILE_HOME_URL = "https://m.place.naver.com/hospital/13258169/home"
 GRAPHQL_URL = "https://m.booking.naver.com/graphql?opName=hourlySchedule"
+
+# ---------------------------------------------------------------------------
+# 예약창(페이지) 열림/닫힘 판별
+# ---------------------------------------------------------------------------
+# 달력 API는 '슬롯 잔여'를 알려주지만, 사용자가 링크로 들어갔을 때 보는 예약 페이지는
+# 별개로 닫혀 있을 수 있다("운영하지 않는 예약 페이지입니다" — 업체가 예약 페이지를 닫았거나
+# 매진으로 예약 서비스가 닫힌 경우). 그래서 새 날짜 알림을 보내기 직전에 상품 페이지 HTML을
+# 1회만 조회해 그 상태를 알림에 함께 적는다. 평소 감시 주기·호출량은 건드리지 않는다.
+BOOKING_STATUS_URL = CALENDAR_URL
+# 알림 직전 1회뿐이라 짧게 끊는다. 이 조회가 늦어도 알림 자체는 반드시 나가야 한다.
+BOOKING_STATUS_TIMEOUT_S = 4.0
+
+STATUS_OPEN = "open"
+STATUS_CLOSED = "closed"
+STATUS_UNKNOWN = "unknown"
+
+# 알림에 그대로 쓰는 상태 문구.
+STATUS_LABELS = {
+    STATUS_OPEN: "🟢 예약창 열림 (바로 진입 가능)",
+    STATUS_CLOSED: "🔴 예약창 닫힘 (\"운영하지 않는 페이지\" 뜰 수 있음)",
+    STATUS_UNKNOWN: "⚪ 예약창 상태 확인 불가",
+}
+
+# 닫힘 화면 문구(네이버 예약 고객센터: 업체가 예약 페이지를 닫았거나 매진으로 예약 서비스가
+# 닫힌 경우 이 안내가 보인다). 열림 문구보다 먼저 본다 — 닫힘 화면에도 앱 상태 스크립트가
+# 함께 내려올 수 있기 때문이다.
+BOOKING_CLOSED_MARKERS = ("운영하지 않는 예약 페이지입니다",)
+# 열림 화면 문구: 달력 안내 헤더(SSR)와 예약 상태 스크립트(약한 신호, 헤더가 없을 때만 사용).
+BOOKING_OPEN_HEADER_MARKERS = ("날짜와 시간을 선택해 주세요",)
+BOOKING_OPEN_STATE_MARKERS = ("__APOLLO_STATE__",)
+
+PAGE_HEADERS = {
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "ko-KR,ko;q=0.9,en-US;q=0.8,en;q=0.7",
+    "User-Agent": (
+        "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) "
+        "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 "
+        "Mobile/15E148 Safari/604.1"
+    ),
+}
 
 WEEKDAY_KR = ("월", "화", "수", "목", "금", "토", "일")
 
@@ -580,18 +628,92 @@ def send_telegram(text: str) -> bool:
         return False
 
 
-def build_open_message(new_dates: list, detected_at: str) -> str:
-    """새로 열린 날짜 알림. 가장 빠른 날짜의 직행 링크와 모바일 홈 링크를 넣는다."""
+def build_open_message(new_dates: list, detected_at: str,
+                       page_status: str = STATUS_UNKNOWN) -> str:
+    """새로 열린 날짜 알림.
+
+    상단에 예약창(페이지) 열림/닫힘 상태를 적고, 링크를 세 가지로 병기한다.
+    딥링크(?startDate=)가 에러 화면을 띄울 때를 대비해 기본 상품 페이지와 모바일 홈을 함께
+    넣는다.
+    """
     ordered = sorted(new_dates)
+    status = page_status if page_status in STATUS_LABELS else STATUS_UNKNOWN
+    link_day = ordered[0] if ordered else None
     lines = [f"🔔 대추밭백한의원 예약 가능 날짜가 새로 열렸습니다 ({len(ordered)}건)"]
+    lines.append(STATUS_LABELS[status])
     for day in ordered[:10]:
         lines.append(f"• {date_label(day)}")
     if len(ordered) > 10:
         lines.append(f"• 외 {len(ordered) - 10}건")
-    lines.append(f"바로 예약: {date_link(ordered[0])}")
+    if link_day:
+        lines.append(f"바로 예약: {date_link(link_day)}")
+    lines.append(f"기본 상품: {CALENDAR_URL}")
     lines.append(f"모바일 홈: {PLACE_MOBILE_HOME_URL}")
     lines.append(f"감지 시각: {detected_at}")
     return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# 예약창 상태 1회 확인 (알림 직전에만)
+# ---------------------------------------------------------------------------
+def page_status_marker(html) -> tuple:
+    """페이지 HTML에서 예약창 상태를 판별한다. 반환: (상태, 판별 근거).
+
+    닫힘 문구를 먼저 본다. 닫힘 화면에도 앱 상태 스크립트(__APOLLO_STATE__)가 함께 내려올 수
+    있어서, 열림 신호보다 닫힘 신호를 우선해야 오판이 없다.
+    """
+    text = html or ""
+    for marker in BOOKING_CLOSED_MARKERS:
+        if marker in text:
+            return STATUS_CLOSED, f"'{marker}' 문구"
+    for marker in BOOKING_OPEN_HEADER_MARKERS:
+        if marker in text:
+            return STATUS_OPEN, f"'{marker}' 문구"
+    for marker in BOOKING_OPEN_STATE_MARKERS:
+        if marker in text:
+            return STATUS_OPEN, f"예약 상태 스크립트({marker})"
+    return STATUS_UNKNOWN, "판별 문구 없음"
+
+
+def parse_page_status(html) -> str:
+    """HTML → 'open' / 'closed' / 'unknown'."""
+    return page_status_marker(html)[0]
+
+
+def _status_result(status: str, reason: str = "") -> dict:
+    return {"status": status, "reason": reason, "checked_at": now_iso()}
+
+
+def fetch_booking_status(opener=None, timeout=None, url: str = None) -> dict:
+    """상품 페이지 HTML을 1회 GET 해 예약창 상태를 돌려준다.
+
+    반환: {"status": open/closed/unknown, "reason": 판별 근거, "checked_at": 시각}
+    이 함수는 절대 예외를 올리지 않는다. 확인에 실패해도 취소표 알림은 그대로 나가야 한다.
+    """
+    timeout = BOOKING_STATUS_TIMEOUT_S if timeout is None else timeout
+    target = url or BOOKING_STATUS_URL
+    open_fn = opener or urllib.request.urlopen
+    request = urllib.request.Request(target, headers=PAGE_HEADERS, method="GET")
+    try:
+        with open_fn(request, timeout=timeout) as response:
+            status = getattr(response, "status", None) or response.getcode()
+            final_url = getattr(response, "geturl", lambda: target)()
+            charset = response.headers.get_content_charset() or "utf-8"
+            body = response.read().decode(charset, "replace")
+    except urllib.error.HTTPError as exc:
+        return _status_result(STATUS_UNKNOWN, f"HTTP {exc.code}")
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        return _status_result(STATUS_UNKNOWN, f"요청 실패({short_error(exc)})")
+    except Exception as exc:  # 예상 못 한 오류도 알림을 막지 않는다.
+        return _status_result(STATUS_UNKNOWN, f"오류({exc.__class__.__name__})")
+
+    if status is not None and status >= 400:
+        return _status_result(STATUS_UNKNOWN, f"HTTP {status}")
+    if "nidlogin" in (final_url or "").lower():
+        return _status_result(STATUS_UNKNOWN, "로그인 화면으로 이동")
+
+    result, reason = page_status_marker(body)
+    return _status_result(result, f"{reason} / HTML {len(body)}자")
 
 
 def build_test_message(available: list, window_start: date, window_end: date, at: str) -> str:
@@ -703,10 +825,28 @@ def is_block_reason(reason: str) -> bool:
     return any(hint in text for hint in BLOCK_REASON_HINTS)
 
 
+def read_page_status_safely(page_status) -> dict:
+    """알림 직전 예약창 상태 조회를 감싼다. 어떤 실패도 '확인 불가'로 흡수한다."""
+    try:
+        result = page_status()
+    except Exception as exc:
+        return _status_result(STATUS_UNKNOWN, f"오류({exc.__class__.__name__})")
+
+    if isinstance(result, str):
+        return _status_result(result if result in STATUS_LABELS else STATUS_UNKNOWN, "")
+    if not isinstance(result, dict):
+        return _status_result(STATUS_UNKNOWN, "판별 결과 형식 이상")
+
+    status = result.get("status")
+    if status not in STATUS_LABELS:
+        status = STATUS_UNKNOWN
+    return _status_result(status, str(result.get("reason") or ""))
+
+
 def run_watch(state: dict, test_notify: bool, fetch=fetch_calendar,
               notify=send_telegram, today=None, now=None, sleep=time.sleep,
               slot_offset: int = 0, align: bool = False,
-              wall_clock=time.time) -> int:
+              wall_clock=time.time, page_status=fetch_booking_status) -> int:
     """감시 한 번(최대 HTTP_ROUNDS회 조회)을 수행하고 종료 코드를 돌려준다."""
     now = now or _seoul_now()
     today = today or now.date()
@@ -783,7 +923,12 @@ def run_watch(state: dict, test_notify: bool, fetch=fetch_calendar,
                 return 0
 
             if fresh:
-                message = build_open_message(fresh, now_iso())
+                # 알림 직전 1회만 예약창 상태를 확인한다. 실패·지연은 알림을 막지 않는다.
+                info = read_page_status_safely(page_status)
+                print(
+                    f"[예약창] 상태 {info['status']} ({info['reason'] or '근거 없음'})"
+                )
+                message = build_open_message(fresh, now_iso(), info["status"])
                 print(f"[알림] 새로 열린 날짜 {len(fresh)}건: {', '.join(fresh)}")
                 print(message)
                 notify(message)

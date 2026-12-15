@@ -11,6 +11,7 @@ import os
 import sys
 import tempfile
 import unittest
+import urllib.error
 from datetime import date, datetime, timedelta
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -62,6 +63,66 @@ DEC = date(2026, 12, 1)
 DEC_END = date(2026, 12, 31)
 JAN = date(2027, 1, 1)
 JAN_END = date(2027, 1, 31)
+
+
+# ---------------------------------------------------------------------------
+# 예약창(페이지) 상태 조회 테스트용 대역
+# ---------------------------------------------------------------------------
+OPEN_HTML = (
+    '<h3 class="Section__title">날짜와 시간을 선택해 주세요</h3>'
+    '<div class="Schedule__calendar_area"></div>'
+    '<script>window.__APOLLO_STATE__={"Business:1359557":{}}</script>'
+)
+CLOSED_HTML = (
+    '<h3>운영하지 않는 예약 페이지입니다.</h3>'
+    '<script>window.__APOLLO_STATE__={"Business:1359557":{}}</script>'
+)
+BLOCK_HTML = "<!doctype html><html><body>잠시 후 다시 이용해 주세요</body></html>"
+
+
+class FakeHeaders:
+    def __init__(self, charset=None):
+        self._charset = charset
+
+    def get_content_charset(self):
+        return self._charset
+
+
+class FakeResponse:
+    """urlopen이 돌려주는 응답 대역(컨텍스트 매니저)."""
+
+    def __init__(self, body, status=200, url=None):
+        self._body = body.encode("utf-8")
+        self.status = status
+        self._url = url or check.BOOKING_STATUS_URL
+        self.headers = FakeHeaders()
+
+    def read(self):
+        return self._body
+
+    def getcode(self):
+        return self.status
+
+    def geturl(self):
+        return self._url
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc_info):
+        return False
+
+
+def status_opener(body, status=200, url=None, calls=None):
+    """미리 정한 HTML을 돌려주는 opener. calls를 주면 호출 인자를 기록한다."""
+
+    def opener(request, timeout=None):
+        if calls is not None:
+            calls.append({"url": request.full_url, "timeout": timeout,
+                          "method": request.get_method()})
+        return FakeResponse(body, status=status, url=url)
+
+    return opener
 
 
 class StateDirMixin:
@@ -195,6 +256,140 @@ class ParseTests(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
+# 예약창(페이지) 상태 판별
+# ---------------------------------------------------------------------------
+class PageStatusParseTests(unittest.TestCase):
+    def test_open_page_markers(self):
+        self.assertEqual(check.parse_page_status(OPEN_HTML), check.STATUS_OPEN)
+        # 달력 헤더가 없어도 예약 상태 스크립트가 있으면 열림으로 본다(약한 신호).
+        self.assertEqual(check.parse_page_status("<script>window.__APOLLO_STATE__={}</script>"),
+                         check.STATUS_OPEN)
+
+    def test_closed_page_marker(self):
+        self.assertEqual(check.parse_page_status(CLOSED_HTML), check.STATUS_CLOSED)
+        self.assertEqual(check.parse_page_status("운영하지 않는 예약 페이지입니다"),
+                         check.STATUS_CLOSED)
+
+    def test_closed_marker_wins_over_state_script(self):
+        # 닫힐 화면에도 __APOLLO_STATE__가 함께 내려온다 → 닫힘을 먼저 봐야 한다.
+        body = CLOSED_HTML + OPEN_HTML
+        self.assertEqual(check.parse_page_status(body), check.STATUS_CLOSED)
+
+    def test_unknown_page(self):
+        self.assertEqual(check.parse_page_status(BLOCK_HTML), check.STATUS_UNKNOWN)
+        self.assertEqual(check.parse_page_status(""), check.STATUS_UNKNOWN)
+        self.assertEqual(check.parse_page_status(None), check.STATUS_UNKNOWN)
+
+    def test_marker_reason_is_reported(self):
+        _, reason = check.page_status_marker(CLOSED_HTML)
+        self.assertIn("운영하지 않는 예약 페이지입니다", reason)
+        _, reason = check.page_status_marker(OPEN_HTML)
+        self.assertIn("날짜와 시간을 선택해 주세요", reason)
+
+
+class BookingStatusFetchTests(unittest.TestCase):
+    def test_open_html_is_read_with_one_short_get(self):
+        calls = []
+        result = check.fetch_booking_status(opener=status_opener(OPEN_HTML, calls=calls))
+        self.assertEqual(result["status"], check.STATUS_OPEN)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["method"], "GET")
+        self.assertEqual(calls[0]["timeout"], check.BOOKING_STATUS_TIMEOUT_S)
+        self.assertLessEqual(check.BOOKING_STATUS_TIMEOUT_S, 4.0)
+        self.assertEqual(calls[0]["url"], check.BOOKING_STATUS_URL)
+        self.assertIn("checked_at", result)
+
+    def test_closed_html_is_detected(self):
+        result = check.fetch_booking_status(opener=status_opener(CLOSED_HTML))
+        self.assertEqual(result["status"], check.STATUS_CLOSED)
+
+    def test_timeout_is_unknown_and_does_not_raise(self):
+        def opener(request, timeout=None):
+            raise TimeoutError("timed out")
+
+        result = check.fetch_booking_status(opener=opener)
+        self.assertEqual(result["status"], check.STATUS_UNKNOWN)
+        self.assertIn("요청 실패", result["reason"])
+
+    def test_url_error_is_unknown(self):
+        def opener(request, timeout=None):
+            raise urllib.error.URLError("name resolution failed")
+
+        self.assertEqual(check.fetch_booking_status(opener=opener)["status"],
+                         check.STATUS_UNKNOWN)
+
+    def test_http_error_is_unknown(self):
+        def opener(request, timeout=None):
+            raise urllib.error.HTTPError(check.BOOKING_STATUS_URL, 429,
+                                         "Too Many Requests", None, None)
+
+        result = check.fetch_booking_status(opener=opener)
+        self.assertEqual(result["status"], check.STATUS_UNKNOWN)
+        self.assertIn("429", result["reason"])
+
+    def test_error_status_code_is_unknown(self):
+        result = check.fetch_booking_status(opener=status_opener(OPEN_HTML, status=403))
+        self.assertEqual(result["status"], check.STATUS_UNKNOWN)
+
+    def test_login_redirect_is_unknown(self):
+        result = check.fetch_booking_status(
+            opener=status_opener(OPEN_HTML, url="https://nid.naver.com/nidlogin.login"))
+        self.assertEqual(result["status"], check.STATUS_UNKNOWN)
+        self.assertIn("로그인", result["reason"])
+
+    def test_block_page_is_unknown(self):
+        self.assertEqual(check.fetch_booking_status(opener=status_opener(BLOCK_HTML))["status"],
+                         check.STATUS_UNKNOWN)
+
+    def test_unexpected_error_is_swallowed(self):
+        def opener(request, timeout=None):
+            raise ValueError("boom")
+
+        self.assertEqual(check.fetch_booking_status(opener=opener)["status"],
+                         check.STATUS_UNKNOWN)
+
+
+# ---------------------------------------------------------------------------
+# 알림 문구
+# ---------------------------------------------------------------------------
+class OpenMessageTests(unittest.TestCase):
+    AT = "2026-12-15T23:10:00+09:00"
+
+    def test_links_and_status_for_open(self):
+        text = check.build_open_message(["2027-01-14"], self.AT, check.STATUS_OPEN)
+        self.assertIn("🟢 예약창 열림 (바로 진입 가능)", text)
+        self.assertIn("2027-01-14 (목)", text)
+        self.assertIn(f"바로 예약: {check.CALENDAR_URL}?startDate=2027-01-14", text)
+        self.assertIn(f"기본 상품: {check.CALENDAR_URL}", text)
+        self.assertIn(f"모바일 홈: {check.PLACE_MOBILE_HOME_URL}", text)
+        self.assertIn(self.AT, text)
+        # 상태는 제목 바로 밑줄에 온다(상단 표시).
+        self.assertEqual(text.splitlines()[1], check.STATUS_LABELS[check.STATUS_OPEN])
+
+    def test_closed_status_wording(self):
+        text = check.build_open_message(["2027-01-14"], self.AT, check.STATUS_CLOSED)
+        self.assertIn('🔴 예약창 닫힘 ("운영하지 않는 페이지" 뜰 수 있음)', text)
+        self.assertIn("기본 상품", text)
+
+    def test_unknown_status_wording_and_default(self):
+        text = check.build_open_message(["2027-01-14"], self.AT, check.STATUS_UNKNOWN)
+        self.assertIn("⚪ 예약창 상태 확인 불가", text)
+        self.assertIn("⚪ 예약창 상태 확인 불가",
+                      check.build_open_message(["2027-01-14"], self.AT))
+
+    def test_most_dates_link_uses_earliest_date(self):
+        text = check.build_open_message(["2027-02-03", "2026-12-30", "2027-01-14"], self.AT,
+                                        check.STATUS_OPEN)
+        self.assertIn("?startDate=2026-12-30", text)
+        self.assertIn("(3건)", text)
+
+    def test_more_than_ten_dates_are_summarized(self):
+        days = [f"2027-01-{day:02d}" for day in range(1, 13)]
+        text = check.build_open_message(days, self.AT, check.STATUS_OPEN)
+        self.assertIn("외 2건", text)
+
+
+# ---------------------------------------------------------------------------
 # 상태 파일
 # ---------------------------------------------------------------------------
 class StateTests(StateDirMixin, unittest.TestCase):
@@ -220,8 +415,19 @@ class WatchTests(StateDirMixin, unittest.TestCase):
     TODAY = date(2026, 12, 15)
     NOW = datetime(2026, 12, 15, 8, 0, 0)  # 오늘 실제 테스트 시각과 무관하게 고정
 
-    def run_watch(self, body, state, test_notify=False):
+    def run_watch(self, body, state, test_notify=False, page_status=None,
+                  page_status_result=None):
         sent = []
+        self.probes = []
+
+        def probe():
+            self.probes.append(1)
+            if page_status_result == "raise":
+                raise RuntimeError("상태 조회 실패")
+            if page_status_result is not None:
+                return page_status_result
+            return {"status": page_status or check.STATUS_OPEN, "reason": "테스트"}
+
         code = check.run_watch(
             state,
             test_notify,
@@ -230,6 +436,7 @@ class WatchTests(StateDirMixin, unittest.TestCase):
             today=self.TODAY,
             now=self.NOW,
             sleep=lambda seconds: None,
+            page_status=probe,
         )
         return code, sent
 
@@ -359,11 +566,58 @@ class WatchTests(StateDirMixin, unittest.TestCase):
         sent = []
         code = check.run_watch({"available_dates": []}, False, fetch=counting_fetch,
                                notify=sent.append, today=self.TODAY, now=self.NOW,
-                               sleep=lambda s: None)
+                               sleep=lambda s: None,
+                               page_status=lambda: {"status": check.STATUS_OPEN})
         self.assertEqual(code, 0)
         self.assertEqual(sent, [])
         self.assertEqual(len(calls), check.HTTP_ROUNDS)
         self.assertEqual(self.read_state()["available_dates"], [])
+
+    # --- 예약창 상태 병기 -------------------------------------------------
+    def test_alert_carries_open_status_and_probes_exactly_once(self):
+        start, end = check.watch_window(self.TODAY)
+        body = body_for(start, end, bookable_days=["2027-01-14"])
+        code, sent = self.run_watch(body, {"available_dates": []}, page_status=check.STATUS_OPEN)
+        self.assertEqual(code, 0)
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(len(self.probes), 1)  # 새 날짜 알림 1건당 1회만 조회
+        self.assertIn(check.STATUS_LABELS[check.STATUS_OPEN], sent[0])
+
+    def test_alert_carries_closed_status(self):
+        start, end = check.watch_window(self.TODAY)
+        body = body_for(start, end, bookable_days=["2027-01-14"])
+        code, sent = self.run_watch(body, {"available_dates": []},
+                                    page_status=check.STATUS_CLOSED)
+        self.assertEqual(code, 0)
+        self.assertIn("🔴 예약창 닫힘", sent[0])
+        self.assertIn("운영하지 않는 페이지", sent[0])
+
+    def test_no_alert_means_no_page_probe(self):
+        start, end = check.watch_window(self.TODAY)
+        body = body_for(start, end)  # 새로 열린 날짜 없음
+        code, sent = self.run_watch(body, {"available_dates": []})
+        self.assertEqual(code, 0)
+        self.assertEqual(sent, [])
+        self.assertEqual(self.probes, [])  # 평소 감시에서는 추가 조회를 하지 않는다
+
+    def test_probe_failure_still_sends_alert_as_unknown(self):
+        start, end = check.watch_window(self.TODAY)
+        body = body_for(start, end, bookable_days=["2027-01-14"])
+        code, sent = self.run_watch(body, {"available_dates": []},
+                                    page_status_result="raise")
+        self.assertEqual(code, 0)
+        self.assertEqual(len(sent), 1)
+        self.assertIn("2027-01-14", sent[0])
+        self.assertIn(check.STATUS_LABELS[check.STATUS_UNKNOWN], sent[0])
+        self.assertEqual(self.read_state()["available_dates"], ["2027-01-14"])
+
+    def test_unknown_probe_status_does_not_leak_into_label(self):
+        start, end = check.watch_window(self.TODAY)
+        body = body_for(start, end, bookable_days=["2027-01-14"])
+        code, sent = self.run_watch(body, {"available_dates": []},
+                                    page_status_result={"status": "weird"})
+        self.assertEqual(len(sent), 1)
+        self.assertIn(check.STATUS_LABELS[check.STATUS_UNKNOWN], sent[0])
 
 
 # ---------------------------------------------------------------------------
