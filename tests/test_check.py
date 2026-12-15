@@ -4,6 +4,8 @@
 외부 네트워크는 쓰지 않는다(달력 API 응답은 테스트에서 만든 JSON으로 대체).
 """
 
+import contextlib
+import io
 import json
 import os
 import sys
@@ -362,6 +364,193 @@ class WatchTests(StateDirMixin, unittest.TestCase):
         self.assertEqual(sent, [])
         self.assertEqual(len(calls), check.HTTP_ROUNDS)
         self.assertEqual(self.read_state()["available_dates"], [])
+
+
+# ---------------------------------------------------------------------------
+# 슬롯 정렬 (SLOT_OFFSET)
+# ---------------------------------------------------------------------------
+class FakeClock:
+    """sleep을 부르면 그만큼 시간이 흐르는 가짜 벽시계."""
+
+    def __init__(self, start: float):
+        self.now = start
+        self.sleeps = []
+
+    def wall(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.sleeps.append(seconds)
+        self.now += seconds
+
+
+class SlotOffsetResolutionTests(unittest.TestCase):
+    def test_unset_means_no_alignment(self):
+        self.assertEqual(check.resolve_slot_offset(env_value=None, argv=[]), (0, False))
+        self.assertEqual(check.resolve_slot_offset(env_value="", argv=[]), (0, False))
+        self.assertEqual(check.resolve_slot_offset(env_value="  ", argv=[]), (0, False))
+
+    def test_values_0_7_14_are_kept(self):
+        for offset in (0, 7, 14):
+            self.assertEqual(check.resolve_slot_offset(env_value=str(offset), argv=[]),
+                             (offset, True))
+
+    def test_value_is_normalized_to_cycle(self):
+        self.assertEqual(check.resolve_slot_offset(env_value="27", argv=[]), (7, True))
+        self.assertEqual(check.resolve_slot_offset(env_value="34", argv=[]), (14, True))
+
+    def test_invalid_value_falls_back_to_zero_but_still_aligns(self):
+        self.assertEqual(check.resolve_slot_offset(env_value="abc", argv=[]), (0, True))
+
+    def test_cli_argument_wins_over_env(self):
+        self.assertEqual(check.resolve_slot_offset(env_value="0", argv=["--slot-offset", "7"]),
+                         (7, True))
+        self.assertEqual(check.resolve_slot_offset(env_value="7", argv=["--slot-offset=14"]),
+                         (14, True))
+
+    def test_cli_argument_alone_enables_alignment(self):
+        self.assertEqual(check.resolve_slot_offset(env_value=None, argv=["--slot-offset", "0"]),
+                         (0, True))
+
+
+class SlotAlignWaitTests(unittest.TestCase):
+    def test_waits_until_slot_second(self):
+        # 20으로 나눈 나머지가 3.4초일 때 7초 슬롯까지는 3.6초 기다린다.
+        now = 1_700_000_000.0  # % 20 == 0
+        self.assertAlmostEqual(check.slot_align_wait(now + 3.4, 7), 3.6, places=3)
+        self.assertAlmostEqual(check.slot_align_wait(now + 0.0, 7), 7.0, places=3)
+        self.assertAlmostEqual(check.slot_align_wait(now + 0.0, 14), 14.0, places=3)
+
+    def test_already_aligned_needs_no_wait(self):
+        now = 1_700_000_000.0
+        self.assertEqual(check.slot_align_wait(now, 0), 0.0)
+        self.assertEqual(check.slot_align_wait(now + 7.0, 7), 0.0)
+        # 슬롯을 조금 지난 상태(0.05초)도 이미 정렬된 것으로 본다(20초를 헛되이 기다리지 않음).
+        self.assertEqual(check.slot_align_wait(now + 7.05, 7), 0.0)
+
+    def test_wait_never_exceeds_cycle(self):
+        now = 1_700_000_000.0
+        for step in range(0, 200):
+            wait = check.slot_align_wait(now + step * 0.1, 14)
+            self.assertGreaterEqual(wait, 0.0)
+            self.assertLessEqual(wait, check.SLOT_CYCLE_S)
+
+    def test_align_to_slot_sleeps_and_returns_anchor(self):
+        clock = FakeClock(1_700_000_000.0 + 3.4)
+        anchor = check.align_to_slot(7, sleep=clock.sleep, wall_clock=clock.wall)
+        self.assertEqual(len(clock.sleeps), 1)
+        self.assertAlmostEqual(clock.sleeps[0], 3.6, places=3)
+        self.assertAlmostEqual(anchor % check.SLOT_CYCLE_S, 7.0, places=3)
+
+
+class WatchSlotTests(StateDirMixin, unittest.TestCase):
+    TODAY = date(2026, 12, 15)
+    NOW = datetime(2026, 12, 15, 8, 0, 0)
+    EPOCH = 1_700_000_040.0  # % 60 == 0, % 20 == 0 (분·주기 시작점)
+
+    def run_watch(self, body, state, test_notify=False, offset=7, align=True, clock=None):
+        clock = clock or FakeClock(self.EPOCH)
+        sent = []
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            code = check.run_watch(
+                state,
+                test_notify,
+                fetch=lambda start, end: body,
+                notify=sent.append,
+                today=self.TODAY,
+                now=self.NOW,
+                sleep=clock.sleep,
+                slot_offset=offset,
+                align=align,
+                wall_clock=clock.wall,
+            )
+        return code, sent, clock, out.getvalue()
+
+    def body(self, bookable_days=()):
+        start, end = check.watch_window(self.TODAY)
+        return body_for(start, end, bookable_days=bookable_days)
+
+    def test_slot_runs_are_20_seconds_apart_from_the_aligned_second(self):
+        body = self.body()
+        code, sent, clock, out = self.run_watch(body, {"available_dates": []}, offset=7)
+        self.assertEqual(code, 0)
+        self.assertEqual(sent, [])
+        # 정렬 대기 7초 + 회차 간격 20초 × 2
+        self.assertEqual(len(clock.sleeps), 3)
+        self.assertAlmostEqual(clock.sleeps[0], 7.0, places=3)
+        self.assertAlmostEqual(clock.sleeps[1], 20.0, places=3)
+        self.assertAlmostEqual(clock.sleeps[2], 20.0, places=3)
+        self.assertIn("호출 초 7.00, 27.00, 47.00초", out)
+
+    def test_three_slots_are_interleaved_by_seven_seconds(self):
+        body = self.body()
+        seconds = {}
+        for offset in (0, 7, 14):
+            _, _, clock, out = self.run_watch(body, {"available_dates": []}, offset=offset)
+            line = [ln for ln in out.splitlines()
+                    if ln.startswith("[요약]") and "호출 초" in ln][0]
+            seconds[offset] = [float(v) for v in
+                               line.split("호출 초 ")[1].rstrip("초").split(", ")]
+        self.assertEqual(seconds[0], [0.0, 20.0, 40.0])
+        self.assertEqual(seconds[7], [7.0, 27.0, 47.0])
+        self.assertEqual(seconds[14], [14.0, 34.0, 54.0])
+        # 세 러너의 첫 호출은 0/7/14초, 마지막 호출은 40/47/54초 → 6.7초 간격으로 분산.
+        first = sorted(v[0] for v in seconds.values())
+        self.assertEqual(first, [0.0, 7.0, 14.0])
+
+    def test_offset_zero_runs_are_still_aligned(self):
+        body = self.body()
+        clock = FakeClock(self.EPOCH + 3.4)
+        _, _, clock, _ = self.run_watch(body, {"available_dates": []}, offset=0, clock=clock)
+        self.assertEqual(len(clock.sleeps), 3)
+        self.assertAlmostEqual(clock.sleeps[0], 16.6, places=3)  # 0초 슬롯까지 대기
+
+    def test_no_alignment_keeps_plain_20_second_sleeps(self):
+        body = self.body()
+        code, sent, clock, out = self.run_watch(body, {"available_dates": []},
+                                               align=False)
+        self.assertEqual(code, 0)
+        self.assertEqual(clock.sleeps, [check.HTTP_ROUND_INTERVAL_S] * 2)
+        self.assertNotIn("[정렬]", out)
+
+    def test_test_notify_skips_alignment_wait(self):
+        body = self.body()
+        code, sent, clock, out = self.run_watch(body, {"available_dates": []},
+                                               test_notify=True, offset=14)
+        self.assertEqual(code, 0)
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(clock.sleeps, [])
+        self.assertIn("슬롯 정렬 대기 없이", out)
+
+    def test_throttle_stops_without_touching_state(self):
+        start, end = check.watch_window(self.TODAY)
+        self.write_state({
+            "available_dates": ["2026-12-20"],
+            "window_start": start.isoformat(),
+            "window_end": end.isoformat(),
+        })
+        before = self.read_state()
+        calls = []
+
+        def throttled(s, e):
+            calls.append(1)
+            raise check.CalendarParseError("요청 제한(429 상당)",
+                                           detail="BookingAPITooManyRequests")
+
+        clock = FakeClock(self.EPOCH)
+        sent = []
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            code = check.run_watch(check.load_watch_state(), False, fetch=throttled,
+                                   notify=sent.append, today=self.TODAY, now=self.NOW,
+                                   sleep=clock.sleep, slot_offset=7, align=True,
+                                   wall_clock=clock.wall)
+        text = out.getvalue()
+        self.assertEqual(code, 0)
+        self.assertEqual(sent, [])
+        self.assertEqual(len(calls), 1)  # 첫 회차에서 즉시 중단
+        self.assertIn("[차단/보류]", text)
+        self.assertIn("차단/오류 1회", text)
+        self.assertEqual(self.read_state(), before)
 
 
 if __name__ == "__main__":

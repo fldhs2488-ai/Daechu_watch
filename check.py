@@ -16,9 +16,18 @@
   '판정 보류'로 처리하고 상태 파일을 덮어쓰지 않는다(오탐·상태 손상 방지).
 - TEST_NOTIFY=true 실행은 테스트 메시지만 보내고 상태 파일은 건드리지 않는다.
 
+슬롯 정렬(SLOT_OFFSET)
+----------------------
+러너 여러 개를 병렬로 띄워 조회 간격을 좁힐 때, 각 러너의 첫 조회 시각을 벽시계 초로
+맞춘다. `SLOT_OFFSET=7`이면 `time.time() % 20`이 7초가 되는 순간까지(최대 20초) 기다린 뒤
+20초 간격으로 3회 조회한다. 그래서 러너 기동 지터와 무관하게 슬롯 0·7·14초 러너의 호출이
+실제로 0/7/14/20/27/34/40/47/54초에 분산된다(1분 9샘플, 실효 약 6.7초 간격).
+`SLOT_OFFSET`이 없으면 정렬 없이 바로 조회한다(기존 동작). TEST_NOTIFY=true도 대기 없이
+즉시 조회한다.
+
 watch.yml과의 호환
 ------------------
-`python check.py` + 환경변수(TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, TEST_NOTIFY)와
+`python check.py` + 환경변수(TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, TEST_NOTIFY, SLOT_OFFSET)와
 `.watch_state/state.json` 상태 파일 경로는 그대로 유지한다.
 """
 
@@ -91,6 +100,11 @@ SLOT_LEAD_MINUTES = 30
 HTTP_ROUNDS = 3
 HTTP_ROUND_INTERVAL_S = 20
 
+# 병렬 러너의 첫 조회를 벽시계 초로 맞출 때 쓰는 주기(=회차 간격)와 허용 오차.
+# 이미 슬롯 초에 거의 닿아 있으면(오차 이내) 굳이 한 바퀴(20초)를 기다리지 않는다.
+SLOT_CYCLE_S = HTTP_ROUND_INTERVAL_S
+SLOT_ALIGN_TOLERANCE_S = 0.15
+
 # 응답이 정상인지 판단할 때 쓰는 최소 기준. 달력이 열려 있으면 한 달에 최소 이만큼의
 # 날짜 정보가 내려온다. 이보다 적으면 '전부 마감'이 아니라 '구조 변경/부분 응답'으로 본다.
 MIN_DATES_PER_MONTH = 10
@@ -99,6 +113,8 @@ STATE_DIR = ".watch_state"
 STATE_PATH = os.path.join(STATE_DIR, "state.json")
 
 THROTTLE_CODES = ("BookingAPITooManyRequests", "TOO_MANY_REQUESTS", "RATE_LIMITED")
+# 차단·제한으로 보는 응답(로그에 [차단/보류]를 남기는 기준).
+BLOCK_REASON_HINTS = ("요청 제한", "HTTP 429", "HTTP 403", "HTTP 401", "차단", "로그인 화면")
 
 
 class CalendarFetchError(Exception):
@@ -138,6 +154,81 @@ def now_iso() -> str:
 def short_error(exc: BaseException) -> str:
     lines = str(exc).strip().splitlines()
     return lines[0] if lines else exc.__class__.__name__
+
+
+# ---------------------------------------------------------------------------
+# 슬롯 정렬 (SLOT_OFFSET)
+# ---------------------------------------------------------------------------
+def _cli_slot_offset(argv):
+    """`--slot-offset 7` / `--slot-offset=7` 인자 값. 없으면 None."""
+    args = list(argv or [])
+    for index, arg in enumerate(args):
+        if arg == "--slot-offset" and index + 1 < len(args):
+            return args[index + 1]
+        if arg.startswith("--slot-offset="):
+            return arg.split("=", 1)[1]
+    return None
+
+
+def resolve_slot_offset(env_value=None, argv=None) -> tuple:
+    """슬롯 오프셋을 정한다. 반환: (정렬된 오프셋 초, 정렬 사용 여부).
+
+    CLI 인자(--slot-offset)가 환경변수 SLOT_OFFSET보다 우선한다. 값이 없으면 정렬하지 않고
+    (기존 동작), 값이 있으면 0으로 읽히더라도 정렬한다(슬롯 0초 러너도 초를 맞춰야 한다).
+    """
+    raw = _cli_slot_offset(argv)
+    if raw is None:
+        raw = os.environ.get("SLOT_OFFSET") if env_value is None else env_value
+    if raw is None or str(raw).strip() == "":
+        return 0, False
+
+    text = str(raw).strip()
+    try:
+        offset = int(text)
+    except ValueError:
+        print(f"[경고] SLOT_OFFSET 값이 정수가 아닙니다('{text}'). 0초 슬롯으로 처리합니다.")
+        return 0, True
+
+    normalized = offset % SLOT_CYCLE_S
+    if normalized != offset:
+        print(
+            f"[경고] SLOT_OFFSET {offset} → {SLOT_CYCLE_S}초 주기 기준 "
+            f"{normalized}초 슬롯으로 맞춥니다."
+        )
+    return normalized, True
+
+
+def slot_align_wait(now: float, offset: int, cycle: int = SLOT_CYCLE_S,
+                    tolerance: float = SLOT_ALIGN_TOLERANCE_S) -> float:
+    """첫 조회를 슬롯 초에 맞추기 위해 기다릴 초(0 ~ cycle)."""
+    target = offset % cycle
+    position = now % cycle
+    wait = (target - position) % cycle
+    if wait <= tolerance or cycle - wait <= tolerance:
+        return 0.0
+    return wait
+
+
+def align_to_slot(offset: int, sleep=time.sleep, wall_clock=time.time) -> float:
+    """벽시계 초를 슬롯에 맞춰 대기하고, 정렬된 기준 시각(epoch)을 돌려준다.
+
+    이후 회차는 이 기준 시각 + 20초 간격으로 예약해, 조회에 걸린 시간 때문에 간격이
+    밀리지 않게 한다.
+    """
+    now = wall_clock()
+    wait = slot_align_wait(now, offset)
+    print(
+        f"[정렬] 슬롯 {offset}초: 현재 위치 {now % SLOT_CYCLE_S:.2f}초 "
+        f"({now_iso()}) → {wait:.2f}초 대기 후 첫 조회"
+    )
+    if wait > 0:
+        sleep(wait)
+    return wall_clock()
+
+
+def second_of_minute(stamp: float) -> float:
+    """로그 확인용: 그 시각의 '분 안에서의 초'(0~60)."""
+    return stamp % 60.0
 
 
 def watch_window(today: date):
@@ -583,72 +674,136 @@ def new_dates_since(previous: dict, current: list) -> tuple:
     return sorted(fresh), sorted(rolled)
 
 
+def log_round_result(calls: list, round_index: int, stamp: float, status: str) -> None:
+    """회차마다 '몇 초에 호출했고 결과가 어땠는지'를 모아 둔다(마지막 [요약]용)."""
+    calls.append({"round": round_index, "at": stamp, "second": second_of_minute(stamp),
+                  "status": status})
+
+
+def print_run_summary(calls: list, slot_offset: int, aligned: bool) -> None:
+    """로그 한 줄만 보면 병렬 슬롯이 의도대로 어긋나 있는지 확인할 수 있게 한다."""
+    if not calls:
+        print("[요약] 달력 API 호출 없음")
+        return
+    slot = f"슬롯 {slot_offset}초" if aligned else "슬롯 미지정"
+    blocked = sum(1 for item in calls if item["status"] != "OK")
+    seconds = ", ".join(f"{item['second']:.2f}" for item in calls)
+    rounds = ", ".join(f"{item['round']}회차 {item['status']}" for item in calls)
+    print(
+        f"[요약] {slot} · 호출 {len(calls)}회 · 정상 {len(calls) - blocked}회 · "
+        f"차단/오류 {blocked}회 · 호출 초 {seconds}초"
+    )
+    print(f"[요약] 회차별 결과: {rounds}")
+    if blocked:
+        print("[차단/보류] 이번 실행은 차단·오류가 있어 상태를 확정하지 않았습니다.")
+
+
+def is_block_reason(reason: str) -> bool:
+    text = str(reason or "")
+    return any(hint in text for hint in BLOCK_REASON_HINTS)
+
+
 def run_watch(state: dict, test_notify: bool, fetch=fetch_calendar,
-              notify=send_telegram, today=None, now=None, sleep=time.sleep) -> int:
+              notify=send_telegram, today=None, now=None, sleep=time.sleep,
+              slot_offset: int = 0, align: bool = False,
+              wall_clock=time.time) -> int:
     """감시 한 번(최대 HTTP_ROUNDS회 조회)을 수행하고 종료 코드를 돌려준다."""
     now = now or _seoul_now()
     today = today or now.date()
     start, end = watch_window(today)
     rounds = 1 if test_notify else HTTP_ROUNDS
+    calls = []
 
     print(
         "[모드] 달력 API: 비로그인 GraphQL(hourlySchedule)로 날짜별 예약 가능 여부를 읽습니다 "
         f"(범위 {start} ~ {end} / 확인 {rounds}회 / 간격 {HTTP_ROUND_INTERVAL_S}초)."
     )
+    if align:
+        print(f"[모드] 슬롯 정렬: SLOT_OFFSET {slot_offset}초 (주기 {SLOT_CYCLE_S}초)")
     print(f"[상태] 직전 예약 가능 날짜 {len(state.get('available_dates') or [])}건")
 
-    last_error = ""
-    for round_index in range(1, rounds + 1):
-        if round_index > 1:
-            sleep(HTTP_ROUND_INTERVAL_S)
+    anchor = None
+    if align and not test_notify:
+        # 첫 조회 전에 벽시계 초를 슬롯에 맞춘다. TEST_NOTIFY는 즉시 실행한다.
+        anchor = align_to_slot(slot_offset, sleep=sleep, wall_clock=wall_clock)
+    elif align and test_notify:
+        print("[정렬] TEST_NOTIFY=true 실행이므로 슬롯 정렬 대기 없이 즉시 조회합니다.")
 
-        print(f"[회차 {round_index}/{rounds}] 달력 API 조회")
-        try:
-            parsed = check_once(today, fetch=fetch, now=now)
-        except CalendarFetchError as exc:
-            last_error = f"{exc.reason}{' / ' + exc.detail if exc.detail else ''}"
-            print(f"[실패] 달력 API 조회 실패: {last_error}")
-            return finish(state, None, last_error, test_notify, notify, parsed=None)
-        except CalendarParseError as exc:
-            last_error = f"{exc.reason}{' / ' + exc.detail if exc.detail else ''}"
-            print(f"[실패] 달력 응답을 해석할 수 없습니다: {last_error}")
-            return finish(state, None, last_error, test_notify, notify, parsed=None)
+    try:
+        for round_index in range(1, rounds + 1):
+            if round_index > 1:
+                if anchor is None:
+                    sleep(HTTP_ROUND_INTERVAL_S)
+                else:
+                    # 조회에 걸린 시간 때문에 간격이 밀리지 않도록 기준 시각에서 역산한다.
+                    target = anchor + (round_index - 1) * HTTP_ROUND_INTERVAL_S
+                    remaining = max(0.0, target - wall_clock())
+                    print(
+                        f"[대기] {remaining:.1f}초 뒤 {round_index}/{rounds}회차 "
+                        f"(슬롯 {slot_offset}초 정렬)"
+                    )
+                    sleep(remaining)
 
-        log_parse_summary(parsed)
-        available = parsed["available"]
-
-        fresh, rolled = new_dates_since(state, available)
-        if rolled:
+            stamp = wall_clock()
             print(
-                f"[비교] 감시 범위가 넓어져 새로 보인 날짜 {len(rolled)}건은 알림에서 제외합니다: "
-                f"{', '.join(rolled)}"
+                f"[회차 {round_index}/{rounds}] 달력 API 조회 "
+                f"(호출 초 {second_of_minute(stamp):.2f}초 / {now_iso()})"
+            )
+            try:
+                parsed = check_once(today, fetch=fetch, now=now)
+            except CalendarFetchError as exc:
+                last_error = f"{exc.reason}{' / ' + exc.detail if exc.detail else ''}"
+                log_round_result(calls, round_index, stamp, f"실패:{exc.reason}")
+                print(f"[실패] 달력 API 조회 실패: {last_error}")
+                if is_block_reason(last_error):
+                    print(f"[차단/보류] {exc.reason} — 이번 회차에서 즉시 중단합니다.")
+                return finish(state, None, last_error, test_notify, notify, parsed=None)
+            except CalendarParseError as exc:
+                last_error = f"{exc.reason}{' / ' + exc.detail if exc.detail else ''}"
+                log_round_result(calls, round_index, stamp, f"실패:{exc.reason}")
+                print(f"[실패] 달력 응답을 해석할 수 없습니다: {last_error}")
+                if is_block_reason(last_error):
+                    print(f"[차단/보류] {exc.reason} — 이번 회차에서 즉시 중단합니다.")
+                return finish(state, None, last_error, test_notify, notify, parsed=None)
+
+            log_round_result(calls, round_index, stamp, "OK")
+            log_parse_summary(parsed)
+            available = parsed["available"]
+
+            fresh, rolled = new_dates_since(state, available)
+            if rolled:
+                print(
+                    f"[비교] 감시 범위가 넓어져 새로 보인 날짜 {len(rolled)}건은 알림에서 제외합니다: "
+                    f"{', '.join(rolled)}"
+                )
+
+            if test_notify:
+                print("[테스트] TEST_NOTIFY=true 실행이므로 상태 파일을 덮어쓰지 않습니다.")
+                notify(build_test_message(available, start, end, now_iso()))
+                return 0
+
+            if fresh:
+                message = build_open_message(fresh, now_iso())
+                print(f"[알림] 새로 열린 날짜 {len(fresh)}건: {', '.join(fresh)}")
+                print(message)
+                notify(message)
+                save_watch_state({
+                    "available_dates": available,
+                    "window_start": start.isoformat(),
+                    "window_end": end.isoformat(),
+                    "updated_at": now_iso(),
+                })
+                return 0
+
+            print(
+                f"[비교] 새로 열린 날짜 없음 (현재 예약 가능 {len(available)}건 / "
+                f"직전 {len(state.get('available_dates') or [])}건)"
             )
 
-        if test_notify:
-            print("[테스트] TEST_NOTIFY=true 실행이므로 상태 파일을 덮어쓰지 않습니다.")
-            notify(build_test_message(available, start, end, now_iso()))
-            return 0
-
-        if fresh:
-            message = build_open_message(fresh, now_iso())
-            print(f"[알림] 새로 열린 날짜 {len(fresh)}건: {', '.join(fresh)}")
-            print(message)
-            notify(message)
-            save_watch_state({
-                "available_dates": available,
-                "window_start": start.isoformat(),
-                "window_end": end.isoformat(),
-                "updated_at": now_iso(),
-            })
-            return 0
-
-        print(
-            f"[비교] 새로 열린 날짜 없음 (현재 예약 가능 {len(available)}건 / "
-            f"직전 {len(state.get('available_dates') or [])}건)"
-        )
-
-    # 모든 회차에서 새 날짜가 없었다 → 상태를 이번 결과로 갱신한다.
-    return finish(state, available, "새로 열린 날짜 없음", test_notify, notify, parsed=parsed)
+        # 모든 회차에서 새 날짜가 없었다 → 상태를 이번 결과로 갱신한다.
+        return finish(state, available, "새로 열린 날짜 없음", test_notify, notify, parsed=parsed)
+    finally:
+        print_run_summary(calls, slot_offset, align)
 
 
 def finish(state: dict, available, reason: str, test_notify: bool, notify, parsed) -> int:
@@ -659,7 +814,7 @@ def finish(state: dict, available, reason: str, test_notify: bool, notify, parse
 
     if available is None:
         print(
-            f"[상태] 판정 보류({reason}): 이전 상태(예약 가능 "
+            f"[차단/보류] 판정 보류({reason}): 이전 상태(예약 가능 "
             f"{len(state.get('available_dates') or [])}건)를 그대로 유지합니다. "
             "차단·구조 변경이면 잠시 뒤 자동으로 다시 확인합니다."
         )
@@ -675,12 +830,13 @@ def finish(state: dict, available, reason: str, test_notify: bool, notify, parse
     return 0
 
 
-def main() -> int:
+def main(argv=None) -> int:
     test_notify = os.environ.get("TEST_NOTIFY", "").strip().lower() in ("true", "1", "yes")
+    slot_offset, align = resolve_slot_offset(argv=sys.argv[1:] if argv is None else argv)
     state = load_watch_state()
     if state.get("updated_at"):
         print(f"[상태] 직전 판정 갱신 시각: {state['updated_at']}")
-    return run_watch(state, test_notify)
+    return run_watch(state, test_notify, slot_offset=slot_offset, align=align)
 
 
 if __name__ == "__main__":
