@@ -9,7 +9,7 @@ import os
 import sys
 import tempfile
 import unittest
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -110,6 +110,26 @@ class ParseTests(unittest.TestCase):
         self.assertEqual(parsed["dates_with_data"], 62)
         check.validate_parse(parsed, DEC, JAN_END)  # 예외 없이 통과해야 한다
 
+    def test_today_slots_already_passed_are_ignored(self):
+        # 오늘 슬롯은 시작 시각이 지났으면(임박 포함) 예약 대상에서 뺀다.
+        entries = [slot("2026-12-15", True, hour=10)]
+        for offset in range(0, 31):
+            day = (DEC + timedelta(days=offset)).isoformat()
+            if day != "2026-12-15":
+                entries.append(slot(day, False, booked=1))
+        for offset in range(1, 31):
+            entries.append(slot((JAN + timedelta(days=offset - 1)).isoformat(), False, booked=1))
+        body = json.dumps({"data": {"schedule": {"bizItemSchedule": {"hourly": entries}}}})
+        now = datetime(2026, 12, 15, 14, 0, 0)
+        parsed = check.parse_schedule(body, DEC, JAN_END, min_day=date(2026, 12, 15), now=now)
+        self.assertEqual(parsed["available"], [])
+
+        # 같은 날 나중 시간대 슬롯이면 예약 가능으로 남는다.
+        entries[0] = slot("2026-12-15", True, hour=17)
+        body = json.dumps({"data": {"schedule": {"bizItemSchedule": {"hourly": entries}}}})
+        parsed = check.parse_schedule(body, DEC, JAN_END, min_day=date(2026, 12, 15), now=now)
+        self.assertEqual(parsed["available"], ["2026-12-15"])
+
     def test_slot_bookable_rules(self):
         self.assertTrue(check.slot_bookable(slot("2026-12-20", True)))
         # 남은 자리 0
@@ -196,6 +216,7 @@ class StateTests(StateDirMixin, unittest.TestCase):
 # ---------------------------------------------------------------------------
 class WatchTests(StateDirMixin, unittest.TestCase):
     TODAY = date(2026, 12, 15)
+    NOW = datetime(2026, 12, 15, 8, 0, 0)  # 오늘 실제 테스트 시각과 무관하게 고정
 
     def run_watch(self, body, state, test_notify=False):
         sent = []
@@ -205,6 +226,7 @@ class WatchTests(StateDirMixin, unittest.TestCase):
             fetch=lambda start, end: body,
             notify=sent.append,
             today=self.TODAY,
+            now=self.NOW,
             sleep=lambda seconds: None,
         )
         return code, sent
@@ -283,7 +305,8 @@ class WatchTests(StateDirMixin, unittest.TestCase):
 
         sent = []
         code = check.run_watch(check.load_watch_state(), False, fetch=boom,
-                               notify=sent.append, today=self.TODAY, sleep=lambda s: None)
+                               notify=sent.append, today=self.TODAY, now=self.NOW,
+                               sleep=lambda s: None)
         self.assertEqual(code, 0)
         self.assertEqual(sent, [])
         self.assertEqual(self.read_state(), before)
@@ -302,7 +325,8 @@ class WatchTests(StateDirMixin, unittest.TestCase):
 
         sent = []
         code = check.run_watch(check.load_watch_state(), False, fetch=throttled,
-                               notify=sent.append, today=self.TODAY, sleep=lambda s: None)
+                               notify=sent.append, today=self.TODAY, now=self.NOW,
+                               sleep=lambda s: None)
         self.assertEqual(code, 0)
         self.assertEqual(sent, [])
         self.assertEqual(self.read_state(), before)
@@ -332,7 +356,8 @@ class WatchTests(StateDirMixin, unittest.TestCase):
 
         sent = []
         code = check.run_watch({"available_dates": []}, False, fetch=counting_fetch,
-                               notify=sent.append, today=self.TODAY, sleep=lambda s: None)
+                               notify=sent.append, today=self.TODAY, now=self.NOW,
+                               sleep=lambda s: None)
         self.assertEqual(code, 0)
         self.assertEqual(sent, [])
         self.assertEqual(len(calls), check.HTTP_ROUNDS)

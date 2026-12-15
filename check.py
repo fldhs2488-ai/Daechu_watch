@@ -82,6 +82,10 @@ REQUEST_HEADERS = {
 }
 
 HTTP_TIMEOUT_S = 20
+# 오늘 날짜의 슬롯은 시작 시각이 이만큼 안으로 다가오면 예약 대상에서 뺀다.
+# (이미 지난 시간대의 슬롯도 API 응답에는 잔여 수량이 그대로 남아 있어서, 시간 조건이 없으면
+#  '오늘 예약 가능' 오탐이 생긴다.)
+SLOT_LEAD_MINUTES = 30
 # 1분 주기 실행 한 번 안에서 20초 간격으로 최대 3회 확인한다(0초 → 20초 → 40초).
 # 새로 열린 날짜를 찾으면 그 회차에서 바로 알림을 보내고 남은 대기는 건너뛴다.
 HTTP_ROUNDS = 3
@@ -340,12 +344,14 @@ def _error_codes(errors: list) -> list:
     return codes
 
 
-def parse_schedule(body: str, start: date, end: date, min_day=None) -> dict:
+def parse_schedule(body: str, start: date, end: date, min_day=None, now=None) -> dict:
     """달력 API 응답을 날짜별 상태로 해석한다.
 
     min_day: 예약 가능 날짜로 인정할 가장 이른 날짜(보통 오늘). 네이버는 이미 지난
     날짜의 잔여 슬롯 데이터도 함께 내려주므로, 이 값을 주지 않으면 과거 날짜가
     '예약 가능'으로 섞여 들어온다(오탐의 원인).
+    now: 오늘 날짜의 슬롯 중 이미 시작 시각이 지난(또는 SLOT_LEAD_MINUTES 안으로 다가온)
+    슬롯을 걸러내는 기준 시각(Asia/Seoul). None이면 시간 조건 없이 판단한다.
 
     반환: {
       "available": ["YYYY-MM-DD", ...],   # 실제 예약 가능한 날짜(오름차순)
@@ -358,6 +364,9 @@ def parse_schedule(body: str, start: date, end: date, min_day=None) -> dict:
     응답이 오류·구조 변경 등으로 신뢰할 수 없으면 CalendarParseError를 올린다.
     """
     min_key = min_day.isoformat() if isinstance(min_day, date) else (min_day or None)
+    cutoff = None
+    if isinstance(now, datetime):
+        cutoff = now.replace(tzinfo=None) + timedelta(minutes=SLOT_LEAD_MINUTES)
     try:
         data = json.loads(body)
     except ValueError:
@@ -406,6 +415,15 @@ def parse_schedule(body: str, start: date, end: date, min_day=None) -> dict:
         bucket = seen.setdefault(day, {"bookable": 0, "closed": 0, "holiday": False})
         if entry.get("isHoliday"):
             bucket["holiday"] = True
+        if slot_bookable(entry) and cutoff is not None and day == cutoff.date().isoformat():
+            # 오늘 슬롯: 시작 시각이 지났거나 임박했으면 예약 대상이 아니다.
+            try:
+                slot_at = datetime.strptime(stamp[:19], "%Y-%m-%dT%H:%M:%S")
+            except ValueError:
+                slot_at = None
+            if slot_at is not None and slot_at <= cutoff:
+                bucket["closed"] += 1
+                continue
         if slot_bookable(entry):
             bucket["bookable"] += 1
             if min_key and day < min_key:
@@ -503,7 +521,7 @@ def build_test_message(available: list, window_start: date, window_end: date, at
 # ---------------------------------------------------------------------------
 # 한 회차 확인
 # ---------------------------------------------------------------------------
-def check_once(today: date, fetch=fetch_calendar) -> dict:
+def check_once(today: date, fetch=fetch_calendar, now: datetime = None) -> dict:
     """달력 API를 한 번 조회해 날짜별 가용성을 돌려준다. 실패는 예외로 올린다."""
     start, end = watch_window(today)
     started = time.monotonic()
@@ -512,7 +530,7 @@ def check_once(today: date, fetch=fetch_calendar) -> dict:
     print(f"[API] 응답 {len(body)}자 / {took:.2f}초 (범위 {start} ~ {end})")
 
     # 지난 날짜는 잔여 슬롯이 남아 있어도 예약 대상이 아니므로 오늘부터만 인정한다.
-    parsed = parse_schedule(body, start, end, min_day=today)
+    parsed = parse_schedule(body, start, end, min_day=today, now=now)
     validate_parse(parsed, start, end)
     parsed["window_start"] = start
     parsed["window_end"] = end
@@ -566,9 +584,10 @@ def new_dates_since(previous: dict, current: list) -> tuple:
 
 
 def run_watch(state: dict, test_notify: bool, fetch=fetch_calendar,
-              notify=send_telegram, today=None, sleep=time.sleep) -> int:
+              notify=send_telegram, today=None, now=None, sleep=time.sleep) -> int:
     """감시 한 번(최대 HTTP_ROUNDS회 조회)을 수행하고 종료 코드를 돌려준다."""
-    today = today or _seoul_now().date()
+    now = now or _seoul_now()
+    today = today or now.date()
     start, end = watch_window(today)
     rounds = 1 if test_notify else HTTP_ROUNDS
 
@@ -585,7 +604,7 @@ def run_watch(state: dict, test_notify: bool, fetch=fetch_calendar,
 
         print(f"[회차 {round_index}/{rounds}] 달력 API 조회")
         try:
-            parsed = check_once(today, fetch=fetch)
+            parsed = check_once(today, fetch=fetch, now=now)
         except CalendarFetchError as exc:
             last_error = f"{exc.reason}{' / ' + exc.detail if exc.detail else ''}"
             print(f"[실패] 달력 API 조회 실패: {last_error}")
