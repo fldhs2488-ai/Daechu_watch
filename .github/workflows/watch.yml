@@ -7,6 +7,7 @@ on:
     # ("The shortest interval you can run scheduled workflows is once every 5 minutes").
     # 그래서 이 cron은 실제로는 약 5분 간격으로 실행됩니다. 1분 간격이 꼭 필요하면
     # 외부 스케줄러가 workflow_dispatch를 1분마다 호출하도록 바꿔야 합니다.
+    # (현재는 외부 스케줄러가 매분 workflow_dispatch를 호출하고 있습니다.)
     - cron: "* * * * *"
   workflow_dispatch:
     inputs:
@@ -15,50 +16,71 @@ on:
         required: false
         default: "false"
 
-# 앞 실행이 완전히 끝나 .watch_state(예약창 열림/닫힘 상태)를 캐시에 저장한 뒤에만
-# 다음 실행이 시작되도록 줄을 세운다. 중복 알림 방지 상태가 꼬이지 않게 한다.
-concurrency:
-  group: daechu-watch
-  cancel-in-progress: false
-
 jobs:
   check:
     runs-on: ubuntu-latest
     timeout-minutes: 3
+    # 슬롯 3개를 병렬로 띄운다. 각 러너는 SLOT_OFFSET(0·7·14초)에 첫 조회를 맞추고
+    # 20초 간격으로 3회 조회한다. 그래서 실제 호출 시각이 0/7/14/20/27/34/40/47/54초로
+    # 퍼져 분당 9샘플(실효 약 6.7초 간격)이 된다.
+    # (TEST_NOTIFY=true 수동 실행이면 아래 두 스텝의 if 때문에 0초 슬롯만 실제로 조회·알림한다.
+    #  job 수준 if는 matrix 컨텍스트를 쓸 수 없어 스텝 수준에서 거른다.)
+    strategy:
+      fail-fast: false
+      matrix:
+        offset: [0, 7, 14]
+    # 슬롯마다 따로 줄을 세운다. 같은 슬롯의 앞 실행이 상태(.watch_state)를 캐시에 저장하고
+    # 끝난 뒤에만 다음 실행이 시작되게 해서 중복 알림 방지 상태가 꼬이지 않게 한다.
+    #
+    # 워크플로 최상위(workflow-level)에 concurrency를 하나만 두면 matrix의 세 job이 모두
+    # 같은 그룹에 들어가 한 번에 하나씩 순차 실행된다(GitHub 문서: "only a single job or
+    # workflow using the same concurrency group will run at a time", 워크플로 수준 그룹은
+    # github/inputs/vars 컨텍스트만 쓸 수 있어 matrix를 넣을 수도 없다). 그러면 병렬 감시가
+    # 사라지고 한 사이클이 3배(약 3분)로 늘어 1분 주기 디스패치가 계속 밀린다. 그래서
+    # 그룹을 job 수준으로 내리고 슬롯을 이름에 넣어, 슬롯끼리는 병렬·같은 슬롯끼리만
+    # 직렬이 되게 한다.
+    concurrency:
+      group: daechu-watch-slot-${{ matrix.offset }}
+      cancel-in-progress: false
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      # 초고속 모드: check.py가 표준 라이브러리(urllib)로 장소 상세 HTML을 받아
-      # naverBooking(예약 채널) 값만 읽는다. 브라우저도, 추가 패키지도 필요 없어서
-      # pip install / playwright install 스텝을 두지 않는다(설치 대기 0초).
-      # 한 번의 실행에서 20초 간격으로 최대 3회(0·20·40초) 확인하고, 예약창이 열리면
-      # 그 자리에서 알림을 보낸 뒤 남은 대기 없이 끝난다(보통 45초 안쪽).
-      # 직전 실행이 남긴 예약창 상태(state.json)를 복원한다. 없으면 빈 디렉터리로 시작한다.
-      - name: 이전 실행의 예약창 상태 복원
+      # 초고속 모드: check.py가 표준 라이브러리(urllib)로 예약 달력 GraphQL(hourlySchedule)을
+      # 호출해 날짜별 예약 가능 여부를 읽는다. 브라우저도, 추가 패키지도 필요 없다.
+      # 슬롯마다 자기 상태 캐시만 복원한다(키에 슬롯 번호 포함 → 다른 슬롯 상태와 섞이지 않음).
+      - name: 이전 실행의 예약창 상태 복원 (슬롯 ${{ matrix.offset }}초)
         uses: actions/cache/restore@v4
         with:
           path: .watch_state
-          key: daechu-watch-state-${{ github.run_id }}
-          restore-keys: daechu-watch-state-
-      - name: 감시 실행
+          key: daechu-watch-state-slot-${{ matrix.offset }}-${{ github.run_id }}
+          restore-keys: daechu-watch-state-slot-${{ matrix.offset }}-
+      - name: 감시 실행 (슬롯 ${{ matrix.offset }}초)
+        # 수동 테스트 실행에서는 슬롯 0초만 조회·알림한다(테스트 알림 3통 방지).
+        if: ${{ github.event.inputs.test_notify != 'true' || matrix.offset == 0 }}
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           NAVER_NID_AUT: ${{ secrets.NAVER_NID_AUT }}
           NAVER_NID_SES: ${{ secrets.NAVER_NID_SES }}
           TEST_NOTIFY: ${{ github.event.inputs.test_notify || 'false' }}
-        run: python check.py
+          # 이 러너가 첫 조회를 맞출 벽시계 초(0·7·14). 값이 있으면 check.py가 최대 20초
+          # 기다려 초를 맞춘 뒤 20초 간격 3회 조회한다.
+          SLOT_OFFSET: ${{ matrix.offset }}
+        # -u: 출력을 버퍼에 모으지 않고 즉시 흘려보낸다. 그래야 Actions 로그의 줄 타임스탬프가
+        # 실제 호출 시각과 맞아 슬롯 간격을 눈으로 검증할 수 있다.
+        run: python -u check.py
       # check.py가 중간에 예외로 끝나도 저장 스텝이 실패하지 않도록 디렉터리를 보장한다.
       - name: 상태 디렉터리 보장
         if: always()
         run: mkdir -p .watch_state
-      # 이번 실행의 판정을 다음 실행으로 넘긴다. 키가 실행마다 달라 캐시가 덮어써지지 않고,
-      # 다음 실행은 restore-keys로 가장 최근 것 하나를 복원한다.
-      - name: 이번 실행의 예약창 상태 저장
-        if: always()
+      # 이번 실행의 판정을 같은 슬롯의 다음 실행으로 넘긴다. 키가 실행마다 달라 캐시가
+      # 덮어써지지 않고, 다음 실행은 restore-keys로 그 슬롯의 가장 최근 것 하나를 복원한다.
+      - name: 이번 실행의 예약창 상태 저장 (슬롯 ${{ matrix.offset }}초)
+        # 조회를 건너뛴 슬롯은 빈 상태를 저장하지 않는다(슬롯별 상태 훼손 방지).
+        if: ${{ always() && (github.event.inputs.test_notify != 'true' || matrix.offset == 0) }}
         uses: actions/cache/save@v4
         with:
           path: .watch_state
-          key: daechu-watch-state-${{ github.run_id }}
+          key: daechu-watch-state-slot-${{ matrix.offset }}-${{ github.run_id }}
