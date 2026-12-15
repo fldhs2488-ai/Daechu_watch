@@ -5,6 +5,7 @@
 """
 
 import contextlib
+import gzip
 import io
 import json
 import os
@@ -139,21 +140,34 @@ BLOCK_HTML = "<!doctype html><html><body>잠시 후 다시 이용해 주세요</
 
 
 class FakeHeaders:
-    def __init__(self, charset=None):
+    def __init__(self, charset=None, content_encoding=None):
         self._charset = charset
+        self._encoding = content_encoding
 
     def get_content_charset(self):
         return self._charset
 
+    def get(self, name, default=None):
+        if str(name).lower() == "content-encoding":
+            return self._encoding
+        return default
+
 
 class FakeResponse:
-    """urlopen이 돌려주는 응답 대역(컨텍스트 매니저)."""
+    """urlopen이 돌려주는 응답 대역(컨텍스트 매니저).
 
-    def __init__(self, body, status=200, url=None):
-        self._body = body.encode("utf-8")
+    gzipped=True면 실제 서버처럼 gzip으로 압축된 본문을 돌려주고 헤더에
+    `Content-Encoding: gzip`을 싣는다(2026-12-16 실측: 플레이스 홈은 gzip을 지원한다).
+    """
+
+    def __init__(self, body, status=200, url=None, gzipped=False):
+        raw = body if isinstance(body, bytes) else body.encode("utf-8")
+        if gzipped:
+            raw = gzip.compress(raw)
+        self._body = raw
         self.status = status
         self._url = url or check.BOOKING_STATUS_URL
-        self.headers = FakeHeaders()
+        self.headers = FakeHeaders(content_encoding="gzip" if gzipped else None)
 
     def read(self):
         return self._body
@@ -171,7 +185,7 @@ class FakeResponse:
         return False
 
 
-def status_opener(body, status=200, url=None, calls=None):
+def status_opener(body, status=200, url=None, calls=None, gzipped=False):
     """미리 정한 HTML을 돌려주는 opener. calls를 주면 호출 인자를 기록한다."""
 
     def opener(request, timeout=None):
@@ -179,7 +193,7 @@ def status_opener(body, status=200, url=None, calls=None):
             calls.append({"url": request.full_url, "timeout": timeout,
                           "method": request.get_method(),
                           "headers": dict(request.header_items())})
-        return FakeResponse(body, status=status, url=url)
+        return FakeResponse(body, status=status, url=url, gzipped=gzipped)
 
     return opener
 
@@ -467,11 +481,16 @@ class BookingStatusFetchTests(unittest.TestCase):
         self.assertLessEqual(check.BOOKING_STATUS_TIMEOUT_S, 4.0)
         self.assertEqual(calls[0]["url"], check.PLACE_MOBILE_HOME_URL)
         self.assertEqual(calls[0]["url"], check.BOOKING_STATUS_URL)
-        # 모바일 UA + 비압축 응답 요청.
+        # 모바일 UA + gzip 응답 요청(플레이스 홈 408KB → 89KB, 2026-12-16 실측).
         headers = {key.lower(): value for key, value in calls[0]["headers"].items()}
         self.assertIn("iphone", headers["user-agent"].lower())
-        self.assertEqual(headers["accept-encoding"], "identity")
+        self.assertEqual(headers["accept-encoding"], "gzip")
         self.assertIn("checked_at", result)
+
+    def test_gzip_response_is_decoded(self):
+        result = check.fetch_booking_status(opener=status_opener(OPEN_HTML, gzipped=True))
+        self.assertEqual(result["status"], check.STATUS_OPEN)
+        self.assertIn("bookingBusinessId=1359557", result["reason"])
 
     def test_closed_html_is_detected(self):
         result = check.fetch_booking_status(opener=status_opener(CLOSED_HTML))
@@ -611,6 +630,18 @@ class StateTests(StateDirMixin, unittest.TestCase):
             fp.write("{not json")
         self.assertEqual(check.load_watch_state()["available_dates"], [])
 
+    def test_page_status_is_read_back(self):
+        self.write_state({"available_dates": ["2026-12-19"], "page_status": "closed"})
+        self.assertEqual(check.load_watch_state()["page_status"], check.STATUS_CLOSED)
+
+    def test_legacy_state_has_no_page_status(self):
+        self.write_state({"available_dates": ["2026-12-19"]})
+        self.assertIsNone(check.load_watch_state()["page_status"])
+
+    def test_unknown_page_status_value_is_dropped(self):
+        self.write_state({"available_dates": [], "page_status": "weird"})
+        self.assertIsNone(check.load_watch_state()["page_status"])
+
 
 # ---------------------------------------------------------------------------
 # 감시 동작
@@ -670,6 +701,7 @@ class WatchTests(StateDirMixin, unittest.TestCase):
             "available_dates": ["2027-01-14"],
             "window_start": start.isoformat(),
             "window_end": end.isoformat(),
+            "page_status": check.STATUS_OPEN,
         })
         code, sent = self.run_watch(body, check.load_watch_state())
         self.assertEqual(code, 0)
@@ -697,6 +729,8 @@ class WatchTests(StateDirMixin, unittest.TestCase):
             "available_dates": [],
             "window_start": "2026-11-01",
             "window_end": "2026-12-31",
+            # 빈자리가 없는 동안에는 page_status를 비우므로, 예약창이 계속 열려 있던 경우를 가정한다.
+            "page_status": check.STATUS_OPEN,
         }
         start, end = check.watch_window(self.TODAY)
         body = body_for(start, end, bookable_days=["2027-01-10"])
@@ -852,6 +886,190 @@ class WatchSlotTimeTests(StateDirMixin, unittest.TestCase):
         self.assertIn("[파싱] 예약 가능 날짜: 2027-01-14 (목) · 15:00", log)
         self.assertIn("[알림] 새로 열린 날짜 1건: 2027-01-14 (목) · 15:00", log)
         self.assertEqual(self.read_state()["available_dates"], ["2027-01-14"])
+
+
+# ---------------------------------------------------------------------------
+# API 빈자리 유지 중 '예약창 열림 전환' 알림
+# ---------------------------------------------------------------------------
+class WatchWindowOpenTests(StateDirMixin, unittest.TestCase):
+    """달력 API에 빈자리가 있는 상태에서 바깥 예약창이 닫힘/미기록 → 열림으로 바뀔 때."""
+
+    TODAY = date(2026, 12, 15)
+    NOW = datetime(2026, 12, 15, 8, 0, 0)
+    DAY = "2026-12-19"
+
+    def body(self, bookable=(DAY,)):
+        start, end = check.watch_window(self.TODAY)
+        return body_for(start, end, bookable_days=list(bookable))
+
+    def state_with(self, page_status, available=(DAY,)):
+        start, end = check.watch_window(self.TODAY)
+        payload = {
+            "available_dates": list(available),
+            "window_start": start.isoformat(),
+            "window_end": end.isoformat(),
+        }
+        if page_status is not None:
+            payload["page_status"] = page_status
+        return payload
+
+    def run_watch(self, body, state, statuses, test_notify=False):
+        """statuses: 회차별로 돌려줄 예약창 상태 목록(마지막 값은 계속 반복)."""
+        sent = []
+        probes = []
+        seq = list(statuses)
+
+        def probe():
+            probes.append(1)
+            status = seq.pop(0) if len(seq) > 1 else seq[0]
+            return {"status": status, "reason": "테스트"}
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            code = check.run_watch(
+                state, test_notify,
+                fetch=lambda s, e: body,
+                notify=sent.append,
+                today=self.TODAY,
+                now=self.NOW,
+                sleep=lambda seconds: None,
+                page_status=probe,
+            )
+        return code, sent, probes, buf.getvalue()
+
+    def test_closed_to_open_alerts_once_with_slot_and_link(self):
+        code, sent, probes, log = self.run_watch(
+            self.body(), self.state_with(check.STATUS_CLOSED), [check.STATUS_OPEN]
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(len(sent), 1)
+        self.assertIn("🟢 예약창 열림 전환", sent[0])
+        self.assertIn("닫힘 → 🟢 열림", sent[0])
+        self.assertIn("• 2026-12-19 (토) · 10:00", sent[0])
+        self.assertIn("?startDate=2026-12-19", sent[0])
+        self.assertIn(check.PLACE_MOBILE_HOME_URL, sent[0])
+        self.assertEqual(len(probes), 1)  # 전환 알림을 보낸 회차에서 끝낸다
+        state = self.read_state()
+        self.assertEqual(state["page_status"], check.STATUS_OPEN)
+        self.assertEqual(state["available_dates"], [self.DAY])
+        self.assertIn("[예약창] 상태 open (직전 closed", log)
+        self.assertIn("[알림] 예약창 열림 전환 (직전 closed → open)", log)
+
+    def test_missing_record_counts_as_transition(self):
+        # 예전 상태 파일(전환 기능 이전)처럼 기록이 없으면, 열림을 보는 순간을 전환으로 본다.
+        code, sent, probes, log = self.run_watch(
+            self.body(), self.state_with(None), [check.STATUS_OPEN]
+        )
+        self.assertEqual(len(sent), 1)
+        self.assertIn("기록 없음 → 🟢 열림", sent[0])
+        self.assertEqual(len(probes), 1)
+
+    def test_unknown_record_counts_as_transition(self):
+        code, sent, probes, log = self.run_watch(
+            self.body(), self.state_with(check.STATUS_UNKNOWN), [check.STATUS_OPEN]
+        )
+        self.assertEqual(len(sent), 1)
+        self.assertIn("확인 불가 → 🟢 열림", sent[0])
+
+    def test_already_open_does_not_alert_but_keeps_checking(self):
+        code, sent, probes, log = self.run_watch(
+            self.body(), self.state_with(check.STATUS_OPEN), [check.STATUS_OPEN]
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(sent, [])
+        self.assertEqual(len(probes), check.HTTP_ROUNDS)  # 빈자리가 있는 회차마다 1회
+        self.assertEqual(self.read_state()["page_status"], check.STATUS_OPEN)
+
+    def test_closed_while_available_is_recorded_without_alert(self):
+        code, sent, probes, log = self.run_watch(
+            self.body(), self.state_with(None), [check.STATUS_CLOSED]
+        )
+        self.assertEqual(sent, [])
+        self.assertEqual(len(probes), check.HTTP_ROUNDS)
+        self.assertEqual(self.read_state()["page_status"], check.STATUS_CLOSED)
+        self.assertIn("[예약창] 빈자리 1일 유지 · 전환 없음", log)
+
+    def test_unknown_does_not_erase_closed_record(self):
+        # 닫힘 → 확인 불가 → 닫힘: 거짓 전환이 생기지 않아야 한다.
+        code, sent, probes, log = self.run_watch(
+            self.body(), self.state_with(check.STATUS_CLOSED),
+            [check.STATUS_CLOSED, check.STATUS_UNKNOWN, check.STATUS_CLOSED],
+        )
+        self.assertEqual(sent, [])
+        self.assertEqual(len(probes), check.HTTP_ROUNDS)
+        self.assertEqual(self.read_state()["page_status"], check.STATUS_CLOSED)
+
+    def test_unknown_then_open_alerts_in_the_later_round(self):
+        code, sent, probes, log = self.run_watch(
+            self.body(), self.state_with(check.STATUS_CLOSED),
+            [check.STATUS_UNKNOWN, check.STATUS_OPEN],
+        )
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(len(probes), 2)  # 1회차 unknown 뒤 2회차 open에서 알림
+        self.assertEqual(self.read_state()["page_status"], check.STATUS_OPEN)
+
+    def test_no_available_slot_clears_record_and_skips_probe(self):
+        state = self.state_with(check.STATUS_OPEN)
+        code, sent, probes, log = self.run_watch(self.body(bookable=()), state,
+                                                [check.STATUS_OPEN])
+        self.assertEqual(code, 0)
+        self.assertEqual(sent, [])
+        self.assertEqual(probes, [])  # 평상시 회차는 추가 조회 0회
+        saved = self.read_state()
+        self.assertIsNone(saved["page_status"])
+        self.assertEqual(saved["available_dates"], [])
+
+    def test_fresh_alert_stores_status_so_transition_is_not_repeated(self):
+        start, end = check.watch_window(self.TODAY)
+        code, sent, probes, log = self.run_watch(self.body(), {"available_dates": []},
+                                                [check.STATUS_OPEN])
+        self.assertEqual(len(sent), 1)
+        self.assertIn("새로 열렸습니다", sent[0])  # 첫 알림은 기존 '새 날짜' 알림
+        self.assertEqual(self.read_state()["page_status"], check.STATUS_OPEN)
+
+        # 같은 상태로 한 번 더: 새 날짜도 없고 예약창도 계속 열림 → 중복 알림 없음
+        code, sent, probes, log = self.run_watch(self.body(), check.load_watch_state(),
+                                                [check.STATUS_OPEN])
+        self.assertEqual(sent, [])
+
+    def test_test_notify_sends_only_test_message_without_probe(self):
+        before = self.state_with(check.STATUS_CLOSED)
+        self.write_state(before)
+        code, sent, probes, log = self.run_watch(self.body(), check.load_watch_state(),
+                                                [check.STATUS_OPEN], test_notify=True)
+        self.assertEqual(len(sent), 1)
+        self.assertIn("테스트", sent[0])
+        self.assertEqual(probes, [])
+        self.assertEqual(self.read_state(), before)
+
+
+class WindowOpenMessageTests(unittest.TestCase):
+    AT = "2026-12-16T08:23:00+09:00"
+
+    def test_title_status_switch_slot_and_links(self):
+        text = check.build_window_open_message(
+            ["2026-12-19"], self.AT,
+            {"2026-12-19": ["10:00"]}, check.STATUS_CLOSED,
+        )
+        self.assertIn("🟢 예약창 열림 전환", text)
+        self.assertIn("닫힘 → 🟢 열림", text)
+        self.assertIn("• 2026-12-19 (토) · 10:00", text)
+        self.assertIn(f"바로 예약: {check.CALENDAR_URL}?startDate=2026-12-19", text)
+        self.assertIn(f"기본 상품: {check.CALENDAR_URL}", text)
+        self.assertIn(f"모바일 홈: {check.PLACE_MOBILE_HOME_URL}", text)
+        self.assertIn("감지 시각: 2026-12-16T08:23:00+09:00", text)
+
+    def test_missing_previous_status_says_no_record(self):
+        text = check.build_window_open_message(["2026-12-19"], self.AT)
+        self.assertIn("기록 없음 → 🟢 열림", text)
+        self.assertIn("빈자리 1일", text)
+
+    def test_more_than_ten_days_are_summarized(self):
+        days = [f"2027-01-{day:02d}" for day in range(1, 13)]
+        text = check.build_window_open_message(days, self.AT, None, check.STATUS_UNKNOWN)
+        self.assertIn("빈자리 12일", text)
+        self.assertIn("• 외 2건", text)
+        self.assertIn("확인 불가 → 🟢 열림", text)
 
 
 # ---------------------------------------------------------------------------

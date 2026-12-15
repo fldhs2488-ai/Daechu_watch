@@ -19,10 +19,19 @@
 예약창(페이지) 상태
 -------------------
 슬롯 잔여와 별개로 예약 페이지 자체가 닫혀 있으면(업체 마감·매진으로 인한 "운영하지 않는
-예약 페이지입니다") 사용자가 링크로 들어가도 예약할 수 없다. 그래서 **새 날짜 알림을 보내기
-직전에만** 예약창 상태를 1회 조회(타임아웃 4초)해 열림/닫힘/확인 불가를 판별하고,
-알림 상단에 그 상태와 우회 링크(기본 상품·모바일 홈)를 함께 적는다. 이 조회는 평소 감시
-간격·호출량을 늘리지 않으며, 실패해도 알림 자체는 반드시 발송된다.
+예약 페이지입니다") 사용자가 링크로 들어가도 예약할 수 없다. 그래서 예약창 상태를
+조회(타임아웃 4초)해 열림/닫힘/확인 불가를 판별하고, 알림 상단에 그 상태와 우회
+링크(기본 상품·모바일 홈)를 함께 적는다. 실패해도 알림 자체는 반드시 발송된다.
+
+이 조회는 아래 두 경우에만 한다.
+  · 새 날짜가 열려 알림을 보낼 때 1회
+  · **달력 API에 빈자리가 남아 있는 회차**(`available` 1건 이상)마다 1회 — 빈자리는 그대로인데
+    바깥 예약창이 닫혀 있다가 열리는 '전환'이 사용자가 실제로 예약할 수 있게 되는 순간이다.
+    직전 기록(`state.page_status`)이 열림이 아니었는데 이번에 열림이면 '예약창 열림 전환'
+    알림을 보낸다(한 실행 안에서 보낸 뒤 바로 끝내 중복 발송 없음). 확인 불가(차단·파싱 실패)는
+    직전 기록을 덮어쓰지 않아 닫힘↔확인 불가가 오가도 거짓 전환이 생기지 않는다.
+  · API 빈자리가 0건인 평상시 회차에는 조회하지 않는다(추가 요청 0회, 감시 속도 유지).
+    이때 저장된 `page_status`도 비운다.
 
 판별은 네이버 플레이스 홈(`m.place.naver.com/hospital/13258169/home`) 첫 HTML에 실려 오는
 서버 데이터 `naverBooking`으로 한다(예약 버튼이 붙는 조건과 같은 값).
@@ -53,6 +62,7 @@ watch.yml과의 호환
 `.watch_state/state.json` 상태 파일 경로는 그대로 유지한다.
 """
 
+import gzip
 import json
 import os
 import re
@@ -98,6 +108,12 @@ STATUS_LABELS = {
     STATUS_CLOSED: "🔴 예약창 닫힘 (플레이스에 예약 버튼 없음)",
     STATUS_UNKNOWN: "⚪ 예약창 상태 확인 불가",
 }
+# '전환' 알림에 쓰는 짧은 상태 문구.
+STATUS_SHORT = {
+    STATUS_OPEN: "🟢 열림",
+    STATUS_CLOSED: "🔴 닫힘",
+    STATUS_UNKNOWN: "⚪ 확인 불가",
+}
 
 # 플레이스 홈 HTML에 실린 서버 데이터(naverBooking)에서 예약 채널 값을 읽는 패턴.
 # 응답에 따라 `"naverBooking":{` 또는 JSON 문자열로 한 번 더 이스케이프된
@@ -112,8 +128,10 @@ BOOKING_FIELD_RES = {
 
 PAGE_HEADERS = {
     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-    # 플레이스 홈은 40만자 안팎이다. urllib은 gzip을 자동으로 풀지 않으므로 압축 없이 받는다.
-    "Accept-Encoding": "identity",
+    # 플레이스 홈은 40만자(약 400KB)다. gzip으로 받으면 89KB로 줄어 전송량과 소요 시간이
+    # 함께 줄어든다(2026-12-16 실측: 408KB·1.33초 → 89KB·1.01초). urllib은 압축을 자동으로
+    # 풀지 않으므로 fetch_booking_status에서 직접 푼다.
+    "Accept-Encoding": "gzip",
     "Accept-Language": "ko-KR,ko;q=0.9,en-US;q=0.8,en;q=0.7",
     "User-Agent": (
         "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) "
@@ -403,10 +421,16 @@ def load_watch_state() -> dict:
             print("[상태] 예전 형식(open) 상태 파일입니다. 예약 가능 날짜는 빈 집합으로 시작합니다.")
         dates = []
     clean = sorted({d for d in dates if isinstance(d, str) and len(d) == 10})
+    page_status = data.get("page_status")
+    if page_status not in STATUS_LABELS:
+        # 예전 상태 파일에는 이 기록이 없다. '기록 없음'(None)으로 두면 다음 관찰에서
+        # 열림이면 전환 알림, 닫힘이면 조용히 기록만 한다.
+        page_status = None
     return {
         "available_dates": clean,
         "window_start": data.get("window_start"),
         "window_end": data.get("window_end"),
+        "page_status": page_status,
         "updated_at": data.get("updated_at"),
     }
 
@@ -419,7 +443,8 @@ def save_watch_state(state_payload: dict) -> None:
             fp.write("\n")
         print(
             f"[상태] 저장: 예약 가능 날짜 {len(state_payload.get('available_dates') or [])}건 "
-            f"({state_payload.get('window_start')} ~ {state_payload.get('window_end')})"
+            f"({state_payload.get('window_start')} ~ {state_payload.get('window_end')}) · "
+            f"예약창 {state_payload.get('page_status') or '기록 없음'}"
         )
     except OSError as exc:
         # 상태를 남기지 못하면 다음 실행이 같은 알림을 또 보낼 수 있다. 그래도 감시는 계속한다.
@@ -717,8 +742,36 @@ def build_open_message(new_dates: list, detected_at: str,
     return "\n".join(lines)
 
 
+def build_window_open_message(available: list, detected_at: str, slot_times=None,
+                              previous_status: str = None) -> str:
+    """API 빈자리는 그대로인데 바깥 예약창이 열릴 때 보내는 '예약창 열림 전환' 알림.
+
+    `build_open_message`(새 날짜 알림)와 같은 정보를 담되, 제목과 직전 상태를 달리해
+    두 알림을 구분한다. 날짜·시간대는 이미 받아둔 달력 응답에서 꺼내므로 추가 요청이 없다.
+
+    available: 지금 예약 가능한 날짜(들) — 빈자리가 남아 있던 날이다.
+    previous_status: 전환 직전에 기록해 둔 예약창 상태(None이면 기록 없음).
+    """
+    ordered = sorted(available)
+    times_by_day = slot_times or {}
+    before = STATUS_SHORT.get(previous_status, "기록 없음")
+    link_day = ordered[0] if ordered else None
+    lines = [f"🟢 예약창 열림 전환 — 대추밭백한의원 (빈자리 {len(ordered)}일)"]
+    lines.append(f"플레이스 예약창이 열림: {before} → {STATUS_SHORT[STATUS_OPEN]}")
+    for day in ordered[:10]:
+        lines.append(f"• {date_times_label(day, times_by_day.get(day))}")
+    if len(ordered) > 10:
+        lines.append(f"• 외 {len(ordered) - 10}건")
+    if link_day:
+        lines.append(f"바로 예약: {date_link(link_day)}")
+    lines.append(f"기본 상품: {CALENDAR_URL}")
+    lines.append(f"모바일 홈: {PLACE_MOBILE_HOME_URL}")
+    lines.append(f"감지 시각: {detected_at}")
+    return "\n".join(lines)
+
+
 # ---------------------------------------------------------------------------
-# 예약창 상태 1회 확인 (알림 직전에만)
+# 예약창 상태 확인 (새 날짜 알림 직전 · 빈자리 유지 중)
 # ---------------------------------------------------------------------------
 def _unescape_json_text(html: str) -> str:
     """HTML 안의 서버 데이터가 JSON 문자열로 한 번 더 이스케이프된 경우를 푼다.
@@ -845,6 +898,20 @@ def _status_result(status: str, reason: str = "") -> dict:
     return {"status": status, "reason": reason, "checked_at": now_iso()}
 
 
+def _decompress_page_body(response, raw: bytes) -> bytes:
+    """응답의 Content-Encoding이 gzip이면 본문을 푼다(urllib은 자동으로 풀지 않는다)."""
+    encoding = ""
+    headers = getattr(response, "headers", None)
+    if headers is not None:
+        try:
+            encoding = (headers.get("Content-Encoding") or "").strip().lower()
+        except (AttributeError, TypeError):
+            encoding = ""
+    if encoding in ("gzip", "x-gzip"):
+        return gzip.decompress(raw)
+    return raw
+
+
 def fetch_booking_status(opener=None, timeout=None, url: str = None) -> dict:
     """플레이스 홈 HTML을 1회 GET 해 예약창 상태를 돌려준다.
 
@@ -860,7 +927,8 @@ def fetch_booking_status(opener=None, timeout=None, url: str = None) -> dict:
             status = getattr(response, "status", None) or response.getcode()
             final_url = getattr(response, "geturl", lambda: target)()
             charset = response.headers.get_content_charset() or "utf-8"
-            body = response.read().decode(charset, "replace")
+            raw = _decompress_page_body(response, response.read())
+            body = raw.decode(charset, "replace")
     except urllib.error.HTTPError as exc:
         return _status_result(STATUS_UNKNOWN, f"HTTP {exc.code}")
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
@@ -1010,6 +1078,14 @@ def read_page_status_safely(page_status) -> dict:
     return _status_result(status, str(result.get("reason") or ""))
 
 
+def log_page_status(info: dict, previous=None) -> None:
+    """예약창 상태 조회 결과를 직전 기록과 함께 로그로 남긴다."""
+    prev_label = previous if previous in STATUS_LABELS else "기록 없음"
+    print(
+        f"[예약창] 상태 {info['status']} (직전 {prev_label} / {info['reason'] or '근거 없음'})"
+    )
+
+
 def run_watch(state: dict, test_notify: bool, fetch=fetch_calendar,
               notify=send_telegram, today=None, now=None, sleep=time.sleep,
               slot_offset: int = 0, align: bool = False,
@@ -1092,9 +1168,7 @@ def run_watch(state: dict, test_notify: bool, fetch=fetch_calendar,
             if fresh:
                 # 알림 직전 1회만 예약창 상태를 확인한다. 실패·지연은 알림을 막지 않는다.
                 info = read_page_status_safely(page_status)
-                print(
-                    f"[예약창] 상태 {info['status']} ({info['reason'] or '근거 없음'})"
-                )
+                log_page_status(info, state.get("page_status"))
                 message = build_open_message(fresh, now_iso(), info["status"],
                                              parsed.get("slot_times"))
                 times_by_day = parsed.get("slot_times") or {}
@@ -1104,13 +1178,53 @@ def run_watch(state: dict, test_notify: bool, fetch=fetch_calendar,
                 )
                 print(message)
                 notify(message)
+                # 이번에 본 상태를 함께 남긴다. 처음부터 열려 있던 경우 다음 회차에
+                # '예약창 열림 전환'으로 같은 상황을 또 알리지 않게 하기 위해서다.
                 save_watch_state({
                     "available_dates": available,
                     "window_start": start.isoformat(),
                     "window_end": end.isoformat(),
+                    "page_status": info["status"],
                     "updated_at": now_iso(),
                 })
                 return 0
+
+            if available:
+                # 빈자리는 그대로인데 바깥 예약창이 닫혀 있다가 열리는 순간을 잡는다.
+                # 이때가 링크로 들어가 실제 예약을 할 수 있게 되는 시점이다.
+                info = read_page_status_safely(page_status)
+                previous = state.get("page_status")
+                log_page_status(info, previous)
+                if info["status"] == STATUS_OPEN and previous != STATUS_OPEN:
+                    message = build_window_open_message(
+                        available, now_iso(), parsed.get("slot_times"), previous
+                    )
+                    times_by_day = parsed.get("slot_times") or {}
+                    print(
+                        f"[알림] 예약창 열림 전환 (직전 {previous or '기록 없음'} → open) · "
+                        f"빈자리 {len(available)}일: "
+                        + ", ".join(
+                            date_times_label(day, times_by_day.get(day)) for day in available
+                        )
+                    )
+                    print(message)
+                    notify(message)
+                    save_watch_state({
+                        "available_dates": available,
+                        "window_start": start.isoformat(),
+                        "window_end": end.isoformat(),
+                        "page_status": STATUS_OPEN,
+                        "updated_at": now_iso(),
+                    })
+                    return 0
+                if info["status"] != STATUS_UNKNOWN:
+                    # 확인 불가(차단·파싱 실패)는 직전 기록을 덮어쓰지 않는다.
+                    # 닫힘→확인 불가→닫힘이 오가도 거짓 전환이 생기지 않게 한다.
+                    state["page_status"] = info["status"]
+                print(
+                    f"[예약창] 빈자리 {len(available)}일 유지 · 전환 없음 "
+                    f"(기록 {state.get('page_status') or '기록 없음'})"
+                )
 
             print(
                 f"[비교] 새로 열린 날짜 없음 (현재 예약 가능 {len(available)}건 / "
@@ -1137,10 +1251,16 @@ def finish(state: dict, available, reason: str, test_notify: bool, notify, parse
         )
         return 0
 
+    page_status = state.get("page_status")
+    if not available or page_status not in STATUS_LABELS:
+        # 빈자리가 없으면 예약창 상태도 비운다(다음 빈자리에서 새로 판단).
+        page_status = None
+
     save_watch_state({
         "available_dates": available,
         "window_start": parsed["window_start"].isoformat(),
         "window_end": parsed["window_end"].isoformat(),
+        "page_status": page_status,
         "updated_at": now_iso(),
     })
     print(f"[상태] {reason}")
