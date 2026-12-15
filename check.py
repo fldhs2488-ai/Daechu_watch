@@ -395,7 +395,12 @@ def run_http_watch(state: dict, test_notify: bool) -> int:
             print(f"[속도] 확인 완료: 총 {time.monotonic() - started:.2f}초")
             return finish_watch_run(
                 state, True, f"초고속 HTTP: {why}",
-                open_message=msg, test_notify=test_notify,
+                open_message=msg,
+                test_message=(
+                    "🧪 대추밭 감시 테스트: 현재 예약 신호 열림 상태 (정상 동작 확인)\n"
+                    f"{BOOKING_LINKS}"
+                ),
+                test_notify=test_notify,
             )
 
         # 닫힘: 다음 회차를 확인한다.
