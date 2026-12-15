@@ -340,11 +340,16 @@ def _error_codes(errors: list) -> list:
     return codes
 
 
-def parse_schedule(body: str, start: date, end: date) -> dict:
+def parse_schedule(body: str, start: date, end: date, min_day=None) -> dict:
     """달력 API 응답을 날짜별 상태로 해석한다.
+
+    min_day: 예약 가능 날짜로 인정할 가장 이른 날짜(보통 오늘). 네이버는 이미 지난
+    날짜의 잔여 슬롯 데이터도 함께 내려주므로, 이 값을 주지 않으면 과거 날짜가
+    '예약 가능'으로 섞여 들어온다(오탐의 원인).
 
     반환: {
       "available": ["YYYY-MM-DD", ...],   # 실제 예약 가능한 날짜(오름차순)
+      "past_bookable": [...],              # 과거라서 제외한 날짜(로그·검증용)
       "seen": {date: {"bookable": n, "closed": n, "holiday": bool}},
       "dates_with_data": int,
       "per_month": {"YYYY-MM": n},
@@ -352,6 +357,7 @@ def parse_schedule(body: str, start: date, end: date) -> dict:
     }
     응답이 오류·구조 변경 등으로 신뢰할 수 없으면 CalendarParseError를 올린다.
     """
+    min_key = min_day.isoformat() if isinstance(min_day, date) else (min_day or None)
     try:
         data = json.loads(body)
     except ValueError:
@@ -381,6 +387,7 @@ def parse_schedule(body: str, start: date, end: date) -> dict:
 
     seen = {}
     available = []
+    past_bookable = []
     holiday_bookable = []
     for entry in hourly:
         if not isinstance(entry, dict):
@@ -401,7 +408,10 @@ def parse_schedule(body: str, start: date, end: date) -> dict:
             bucket["holiday"] = True
         if slot_bookable(entry):
             bucket["bookable"] += 1
-            if day not in available:
+            if min_key and day < min_key:
+                if day not in past_bookable:
+                    past_bookable.append(day)
+            elif day not in available:
                 available.append(day)
             if bucket["holiday"] and day not in holiday_bookable:
                 holiday_bookable.append(day)
@@ -414,6 +424,7 @@ def parse_schedule(body: str, start: date, end: date) -> dict:
 
     return {
         "available": sorted(available),
+        "past_bookable": sorted(past_bookable),
         "seen": seen,
         "dates_with_data": len(seen),
         "per_month": per_month,
@@ -500,7 +511,8 @@ def check_once(today: date, fetch=fetch_calendar) -> dict:
     took = time.monotonic() - started
     print(f"[API] 응답 {len(body)}자 / {took:.2f}초 (범위 {start} ~ {end})")
 
-    parsed = parse_schedule(body, start, end)
+    # 지난 날짜는 잔여 슬롯이 남아 있어도 예약 대상이 아니므로 오늘부터만 인정한다.
+    parsed = parse_schedule(body, start, end, min_day=today)
     validate_parse(parsed, start, end)
     parsed["window_start"] = start
     parsed["window_end"] = end
@@ -516,6 +528,11 @@ def log_parse_summary(parsed: dict) -> None:
         f"[파싱] 예약 가능 {len(parsed['available'])}일 / 슬롯 있는 마감·휴무 "
         f"{parsed['dates_with_data'] - len(bookable_days)}일 / 휴무 표시 {len(holiday_days)}일"
     )
+    if parsed.get("past_bookable"):
+        print(
+            f"[파싱] 과거 날짜(제외) {len(parsed['past_bookable'])}일: "
+            f"{', '.join(parsed['past_bookable'])}"
+        )
     if parsed["available"]:
         print(f"[파싱] 예약 가능 날짜: {', '.join(parsed['available'])}")
     if parsed["holiday_bookable"]:

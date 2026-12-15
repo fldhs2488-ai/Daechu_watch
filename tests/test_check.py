@@ -88,6 +88,13 @@ class StateDirMixin:
 # 파싱
 # ---------------------------------------------------------------------------
 class ParseTests(unittest.TestCase):
+    def test_past_dates_are_excluded_from_available(self):
+        # 네이버는 이미 지난 날짜의 잔여 슬롯도 함께 내려준다. 오늘 이전 날짜는 제외해야 한다.
+        body = body_for(DEC, JAN_END, bookable_days=["2026-12-05", "2026-12-13", "2027-01-14"])
+        parsed = check.parse_schedule(body, DEC, JAN_END, min_day=date(2026, 12, 15))
+        self.assertEqual(parsed["available"], ["2027-01-14"])
+        self.assertEqual(parsed["past_bookable"], ["2026-12-05", "2026-12-13"])
+
     def test_parse_finds_bookable_dates(self):
         body = body_for(DEC, JAN_END, bookable_days=["2026-12-20", "2027-01-14"])
         parsed = check.parse_schedule(body, DEC, JAN_END)
@@ -212,6 +219,14 @@ class WatchTests(StateDirMixin, unittest.TestCase):
         self.assertIn("?startDate=2027-01-14", sent[0])
         self.assertIn(check.PLACE_MOBILE_HOME_URL, sent[0])
         self.assertEqual(self.read_state()["available_dates"], ["2027-01-14"])
+
+    def test_past_only_bookable_days_do_not_alert(self):
+        start, end = check.watch_window(self.TODAY)
+        body = body_for(start, end, bookable_days=["2026-12-05", "2026-12-06", "2026-12-07"])
+        code, sent = self.run_watch(body, {"available_dates": []})
+        self.assertEqual(code, 0)
+        self.assertEqual(sent, [])
+        self.assertEqual(self.read_state()["available_dates"], [])
 
     def test_same_dates_do_not_alert_again(self):
         start, end = check.watch_window(self.TODAY)
