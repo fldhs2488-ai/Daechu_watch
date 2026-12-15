@@ -66,17 +66,51 @@ JAN_END = date(2027, 1, 31)
 
 
 # ---------------------------------------------------------------------------
-# 예약창(페이지) 상태 조회 테스트용 대역
+# 예약창(플레이스 홈) 판별 테스트용 대역
 # ---------------------------------------------------------------------------
-OPEN_HTML = (
-    '<h3 class="Section__title">날짜와 시간을 선택해 주세요</h3>'
-    '<div class="Schedule__calendar_area"></div>'
-    '<script>window.__APOLLO_STATE__={"Business:1359557":{}}</script>'
-)
-CLOSED_HTML = (
-    '<h3>운영하지 않는 예약 페이지입니다.</h3>'
-    '<script>window.__APOLLO_STATE__={"Business:1359557":{}}</script>'
-)
+def place_html(booking_id="1359557", booking_url="auto", extra=None, escape=True,
+               include_booking=True, raw=None):
+    """플레이스 홈 응답 대역을 만든다.
+
+    실제 응답(2026-12-15 23:25 확인)은 서버 데이터가 `\"naverBooking\":{...}`처럼
+    이스케이프된 채 script에 들어 있다. escape=True가 그 모양이다.
+    """
+    if raw is not None:
+        return raw
+    data = {
+        "__typename": "PlaceDetailNaverBooking",
+        "bookingBusinessId": booking_id,
+        "businessTypeId": "13",
+        "naverBookingUrl": None,
+        "bookingDisplayName": "방문",
+        "bookingButtonName": "예약",
+        "bookingHubButtonName": None,
+    }
+    if booking_url == "auto":
+        if booking_id is not None:
+            data["naverBookingUrl"] = (
+                f"https://m.booking.naver.com/booking/13/bizes/{booking_id}/items/6566444"
+            )
+    else:
+        data["naverBookingUrl"] = booking_url
+    if extra:
+        data.update(extra)
+    place = {"placeDetail": {"naverBooking": data} if include_booking else {"name": "대추밭백한의원"}}
+    payload = json.dumps(place, ensure_ascii=False)
+    if escape:
+        payload = payload.replace('"', '\\"')
+    return f'<script>window.__PRELOADED_STATE__ = "{payload}";</script>'
+
+
+def escaped_html(payload: dict) -> str:
+    """dict를 실제 플레이스 홈처럼 이스케이프된 script 문자열로 감싼다."""
+    body = json.dumps(payload, ensure_ascii=False).replace('"', '\\"')
+    return f'<script>window.__PRELOADED_STATE__ = "{body}";</script>'
+
+
+OPEN_HTML = place_html("1359557")
+OPEN_HTML_PLAIN = place_html("1359557", escape=False)
+CLOSED_HTML = place_html(None)
 BLOCK_HTML = "<!doctype html><html><body>잠시 후 다시 이용해 주세요</body></html>"
 
 
@@ -119,7 +153,8 @@ def status_opener(body, status=200, url=None, calls=None):
     def opener(request, timeout=None):
         if calls is not None:
             calls.append({"url": request.full_url, "timeout": timeout,
-                          "method": request.get_method()})
+                          "method": request.get_method(),
+                          "headers": dict(request.header_items())})
         return FakeResponse(body, status=status, url=url)
 
     return opener
@@ -256,39 +291,69 @@ class ParseTests(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
-# 예약창(페이지) 상태 판별
+# 예약창(플레이스 홈) 상태 판별
 # ---------------------------------------------------------------------------
 class PageStatusParseTests(unittest.TestCase):
-    def test_open_page_markers(self):
+    def test_booking_id_means_open(self):
         self.assertEqual(check.parse_page_status(OPEN_HTML), check.STATUS_OPEN)
-        # 달력 헤더가 없어도 예약 상태 스크립트가 있으면 열림으로 본다(약한 신호).
-        self.assertEqual(check.parse_page_status("<script>window.__APOLLO_STATE__={}</script>"),
-                         check.STATUS_OPEN)
+        # 이스케이프되지 않은 응답도 같은 판정이어야 한다.
+        self.assertEqual(check.parse_page_status(OPEN_HTML_PLAIN), check.STATUS_OPEN)
+        self.assertEqual(check.parse_page_status(place_html(1359557)), check.STATUS_OPEN)
 
-    def test_closed_page_marker(self):
+    def test_marker_reason_names_booking_id(self):
+        _, reason = check.page_status_marker(OPEN_HTML)
+        self.assertIn("bookingBusinessId=1359557", reason)
+
+    def test_null_booking_id_means_closed(self):
+        # 2026-12-15 23:25 실제 플레이스 홈 응답과 같은 모양(bookingBusinessId=null).
         self.assertEqual(check.parse_page_status(CLOSED_HTML), check.STATUS_CLOSED)
-        self.assertEqual(check.parse_page_status("운영하지 않는 예약 페이지입니다"),
-                         check.STATUS_CLOSED)
+        _, reason = check.page_status_marker(CLOSED_HTML)
+        self.assertIn("bookingBusinessId=null", reason)
 
-    def test_closed_marker_wins_over_state_script(self):
-        # 닫힐 화면에도 __APOLLO_STATE__가 함께 내려온다 → 닫힘을 먼저 봐야 한다.
-        body = CLOSED_HTML + OPEN_HTML
+    def test_missing_booking_field_inside_object_means_closed(self):
+        body = place_html("1359557", booking_url=None, extra={"bookingBusinessId": None})
         self.assertEqual(check.parse_page_status(body), check.STATUS_CLOSED)
+        no_key = escaped_html({"placeDetail": {"naverBooking": {"businessTypeId": "13"}}})
+        self.assertEqual(check.parse_page_status(no_key), check.STATUS_CLOSED)
 
-    def test_unknown_page(self):
+    def test_booking_url_only_means_open(self):
+        body = place_html(None, booking_url="https://m.booking.naver.com/booking/13/bizes/1359557")
+        self.assertEqual(check.parse_page_status(body), check.STATUS_OPEN)
+
+    def test_missing_naver_booking_is_unknown(self):
+        # 예약 데이터가 아예 없으면 구조 변경·차단일 수 있으므로 닫힘으로 단정하지 않는다.
+        self.assertEqual(check.parse_page_status(place_html(include_booking=False)),
+                         check.STATUS_UNKNOWN)
         self.assertEqual(check.parse_page_status(BLOCK_HTML), check.STATUS_UNKNOWN)
         self.assertEqual(check.parse_page_status(""), check.STATUS_UNKNOWN)
         self.assertEqual(check.parse_page_status(None), check.STATUS_UNKNOWN)
 
-    def test_marker_reason_is_reported(self):
-        _, reason = check.page_status_marker(CLOSED_HTML)
-        self.assertIn("운영하지 않는 예약 페이지입니다", reason)
-        _, reason = check.page_status_marker(OPEN_HTML)
-        self.assertIn("날짜와 시간을 선택해 주세요", reason)
+    def test_empty_booking_id_is_not_open(self):
+        body = place_html("", booking_url=None)
+        self.assertEqual(check.parse_page_status(body), check.STATUS_CLOSED)
+
+    def test_broken_json_falls_back_to_field_regex(self):
+        # 값에 잘못된 JSON이 섞여도 필드 단위로 건어내 판정한다.
+        body = ('<script>window.__PRELOADED_STATE__="{\\"naverBooking\\":'
+                '{\\"bookingBusinessId\\":\\"1359557\\",\\"broken\\":}}";</script>')
+        self.assertEqual(check.parse_page_status(body), check.STATUS_OPEN)
+
+    def test_booking_item_shell_is_not_read_as_open(self):
+        # 2026-12-15 오탐 화면: 예약 상품 페이지는 닫혀 있어도 __APOLLO_STATE__를 실어 보낸다.
+        # 그 껌데기를 플레이스 홈 판별에 넣으면 '열림'이 아니라 '확인 불가'여야 한다.
+        shell = ('<script>window.__APOLLO_STATE__={"Business:1359557":{}}'
+                 '<h3>날짜와 시간을 선택해 주세요</h3></script>')
+        self.assertEqual(check.parse_page_status(shell), check.STATUS_UNKNOWN)
+
+    def test_parse_naver_booking_reads_escaped_object(self):
+        objects = check.parse_naver_booking(OPEN_HTML)
+        self.assertEqual(len(objects), 1)
+        self.assertEqual(objects[0]["bookingBusinessId"], "1359557")
+        self.assertEqual(check.parse_naver_booking(""), [])
 
 
 class BookingStatusFetchTests(unittest.TestCase):
-    def test_open_html_is_read_with_one_short_get(self):
+    def test_place_home_is_read_with_one_short_get(self):
         calls = []
         result = check.fetch_booking_status(opener=status_opener(OPEN_HTML, calls=calls))
         self.assertEqual(result["status"], check.STATUS_OPEN)
@@ -296,12 +361,18 @@ class BookingStatusFetchTests(unittest.TestCase):
         self.assertEqual(calls[0]["method"], "GET")
         self.assertEqual(calls[0]["timeout"], check.BOOKING_STATUS_TIMEOUT_S)
         self.assertLessEqual(check.BOOKING_STATUS_TIMEOUT_S, 4.0)
+        self.assertEqual(calls[0]["url"], check.PLACE_MOBILE_HOME_URL)
         self.assertEqual(calls[0]["url"], check.BOOKING_STATUS_URL)
+        # 모바일 UA + 비압축 응답 요청.
+        headers = {key.lower(): value for key, value in calls[0]["headers"].items()}
+        self.assertIn("iphone", headers["user-agent"].lower())
+        self.assertEqual(headers["accept-encoding"], "identity")
         self.assertIn("checked_at", result)
 
     def test_closed_html_is_detected(self):
         result = check.fetch_booking_status(opener=status_opener(CLOSED_HTML))
         self.assertEqual(result["status"], check.STATUS_CLOSED)
+        self.assertIn("bookingBusinessId=null", result["reason"])
 
     def test_timeout_is_unknown_and_does_not_raise(self):
         def opener(request, timeout=None):
@@ -318,7 +389,7 @@ class BookingStatusFetchTests(unittest.TestCase):
         self.assertEqual(check.fetch_booking_status(opener=opener)["status"],
                          check.STATUS_UNKNOWN)
 
-    def test_http_error_is_unknown(self):
+    def test_http_429_is_unknown(self):
         def opener(request, timeout=None):
             raise urllib.error.HTTPError(check.BOOKING_STATUS_URL, 429,
                                          "Too Many Requests", None, None)
@@ -357,7 +428,8 @@ class OpenMessageTests(unittest.TestCase):
 
     def test_links_and_status_for_open(self):
         text = check.build_open_message(["2027-01-14"], self.AT, check.STATUS_OPEN)
-        self.assertIn("🟢 예약창 열림 (바로 진입 가능)", text)
+        self.assertIn(check.STATUS_LABELS[check.STATUS_OPEN], text)
+        self.assertIn("예약창 열림", text)
         self.assertIn("2027-01-14 (목)", text)
         self.assertIn(f"바로 예약: {check.CALENDAR_URL}?startDate=2027-01-14", text)
         self.assertIn(f"기본 상품: {check.CALENDAR_URL}", text)
@@ -368,7 +440,8 @@ class OpenMessageTests(unittest.TestCase):
 
     def test_closed_status_wording(self):
         text = check.build_open_message(["2027-01-14"], self.AT, check.STATUS_CLOSED)
-        self.assertIn('🔴 예약창 닫힘 ("운영하지 않는 페이지" 뜰 수 있음)', text)
+        self.assertIn(check.STATUS_LABELS[check.STATUS_CLOSED], text)
+        self.assertIn("예약창 닫힘", text)
         self.assertIn("기본 상품", text)
 
     def test_unknown_status_wording_and_default(self):
@@ -590,7 +663,7 @@ class WatchTests(StateDirMixin, unittest.TestCase):
                                     page_status=check.STATUS_CLOSED)
         self.assertEqual(code, 0)
         self.assertIn("🔴 예약창 닫힘", sent[0])
-        self.assertIn("운영하지 않는 페이지", sent[0])
+        self.assertIn("예약 버튼 없음", sent[0])
 
     def test_no_alert_means_no_page_probe(self):
         start, end = check.watch_window(self.TODAY)

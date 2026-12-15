@@ -2,9 +2,9 @@
 
 판정 방식
 ---------
-이전 버전은 장소 상세 HTML의 `naverBooking`(예약 버튼) 값만 보고 '예약창 열림'을
-판정했다. 그 신호는 실제 예약 가능한 날짜와 무관해서, 전 날짜가 마감인데도 열림으로
-잘못 알리는 오탐이 있었다.
+장소 상세 HTML의 `naverBooking`(예약 버튼) 값만 보고 '예약창 열림'을 판정하던 초기 버전은
+그 신호가 실제 예약 가능한 날짜와 무관해서, 전 날짜가 마감인데도 열림으로 잘못 알리는
+오탐이 있었다.
 
 지금은 네이버 예약이 비로그인 상태에서도 내려주는 달력 GraphQL
 (`m.booking.naver.com/graphql?opName=hourlySchedule`)을 직접 조회해, 이번 달·다음 달
@@ -20,9 +20,19 @@
 -------------------
 슬롯 잔여와 별개로 예약 페이지 자체가 닫혀 있으면(업체 마감·매진으로 인한 "운영하지 않는
 예약 페이지입니다") 사용자가 링크로 들어가도 예약할 수 없다. 그래서 **새 날짜 알림을 보내기
-직전에만** 상품 페이지 HTML을 1회 조회(타임아웃 4초)해 열림/닫힘/확인 불가를 판별하고,
+직전에만** 예약창 상태를 1회 조회(타임아웃 4초)해 열림/닫힘/확인 불가를 판별하고,
 알림 상단에 그 상태와 우회 링크(기본 상품·모바일 홈)를 함께 적는다. 이 조회는 평소 감시
 간격·호출량을 늘리지 않으며, 실패해도 알림 자체는 반드시 발송된다.
+
+판별은 네이버 플레이스 홈(`m.place.naver.com/hospital/13258169/home`) 첫 HTML에 실려 오는
+서버 데이터 `naverBooking`으로 한다(예약 버튼이 붙는 조건과 같은 값).
+  `bookingBusinessId`(또는 `naverBookingUrl`)에 값이 있음 → 열림
+  `naverBooking`은 있는데 두 값이 null                → 닫힘
+  `naverBooking` 자체가 없음(차단·구조 변경)           → 확인 불가
+  HTTP 오류(429 등)·타임아웃·예외                      → 확인 불가
+예약 상품 페이지(`m.booking.naver.com/.../items/6566444`)는 예약이 닫혀 있어도 CSR 껍데기에
+`__APOLLO_STATE__`를 실어 내려서 '열림'으로 오판했다(2026-12-15 취소표 알림 오탐). 그래서
+판별 근거를 플레이스 홈 서버 데이터로 바꿨다.
 
 슬롯 정렬(SLOT_OFFSET)
 ----------------------
@@ -41,6 +51,7 @@ watch.yml과의 호환
 
 import json
 import os
+import re
 import sys
 import time
 import urllib.error
@@ -64,9 +75,12 @@ GRAPHQL_URL = "https://m.booking.naver.com/graphql?opName=hourlySchedule"
 # ---------------------------------------------------------------------------
 # 달력 API는 '슬롯 잔여'를 알려주지만, 사용자가 링크로 들어갔을 때 보는 예약 페이지는
 # 별개로 닫혀 있을 수 있다("운영하지 않는 예약 페이지입니다" — 업체가 예약 페이지를 닫았거나
-# 매진으로 예약 서비스가 닫힌 경우). 그래서 새 날짜 알림을 보내기 직전에 상품 페이지 HTML을
-# 1회만 조회해 그 상태를 알림에 함께 적는다. 평소 감시 주기·호출량은 건드리지 않는다.
-BOOKING_STATUS_URL = CALENDAR_URL
+# 매진으로 예약 서비스가 닫힌 경우). 그래서 새 날짜 알림을 보내기 직전에 1회만 조회해
+# 그 상태를 알림에 함께 적는다. 평소 감시 주기·호출량은 건드리지 않는다.
+#
+# 조회 대상은 플레이스 홈이다. 예약 상품 페이지는 예약이 닫혀 있어도 CSR 껍데기에
+# `__APOLLO_STATE__`를 실어 내려서 '열림'으로 오판했다(2026-12-15 오탐).
+BOOKING_STATUS_URL = PLACE_MOBILE_HOME_URL
 # 알림 직전 1회뿐이라 짧게 끊는다. 이 조회가 늦어도 알림 자체는 반드시 나가야 한다.
 BOOKING_STATUS_TIMEOUT_S = 4.0
 
@@ -76,21 +90,26 @@ STATUS_UNKNOWN = "unknown"
 
 # 알림에 그대로 쓰는 상태 문구.
 STATUS_LABELS = {
-    STATUS_OPEN: "🟢 예약창 열림 (바로 진입 가능)",
-    STATUS_CLOSED: "🔴 예약창 닫힘 (\"운영하지 않는 페이지\" 뜰 수 있음)",
+    STATUS_OPEN: "🟢 예약창 열림 (플레이스에 예약 버튼 있음)",
+    STATUS_CLOSED: "🔴 예약창 닫힘 (플레이스에 예약 버튼 없음)",
     STATUS_UNKNOWN: "⚪ 예약창 상태 확인 불가",
 }
 
-# 닫힘 화면 문구(네이버 예약 고객센터: 업체가 예약 페이지를 닫았거나 매진으로 예약 서비스가
-# 닫힌 경우 이 안내가 보인다). 열림 문구보다 먼저 본다 — 닫힘 화면에도 앱 상태 스크립트가
-# 함께 내려올 수 있기 때문이다.
-BOOKING_CLOSED_MARKERS = ("운영하지 않는 예약 페이지입니다",)
-# 열림 화면 문구: 달력 안내 헤더(SSR)와 예약 상태 스크립트(약한 신호, 헤더가 없을 때만 사용).
-BOOKING_OPEN_HEADER_MARKERS = ("날짜와 시간을 선택해 주세요",)
-BOOKING_OPEN_STATE_MARKERS = ("__APOLLO_STATE__",)
+# 플레이스 홈 HTML에 실린 서버 데이터(naverBooking)에서 예약 채널 값을 읽는 패턴.
+# 응답에 따라 `"naverBooking":{` 또는 JSON 문자열로 한 번 더 이스케이프된
+# `\"naverBooking\":{` 형태로 내려오므로, 먼저 이스케이프를 풀고(_unescape_json_text) 본다.
+NAVER_BOOKING_RE = re.compile(r'"naverBooking"\s*:\s*\{')
+# 구조가 예상과 달라 json.loads가 실패할 때 쓰는 필드 단위 대체 파서(값은 원문 그대로).
+BOOKING_FIELD_RES = {
+    "bookingBusinessId": re.compile(r'"bookingBusinessId"\s*:\s*([^,}]*)'),
+    "naverBookingUrl": re.compile(r'"naverBookingUrl"\s*:\s*([^,}]*)'),
+    "bookingButtonName": re.compile(r'"bookingButtonName"\s*:\s*([^,}]*)'),
+}
 
 PAGE_HEADERS = {
     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    # 플레이스 홈은 40만자 안팎이다. urllib은 gzip을 자동으로 풀지 않으므로 압축 없이 받는다.
+    "Accept-Encoding": "identity",
     "Accept-Language": "ko-KR,ko;q=0.9,en-US;q=0.8,en;q=0.7",
     "User-Agent": (
         "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) "
@@ -656,23 +675,120 @@ def build_open_message(new_dates: list, detected_at: str,
 # ---------------------------------------------------------------------------
 # 예약창 상태 1회 확인 (알림 직전에만)
 # ---------------------------------------------------------------------------
-def page_status_marker(html) -> tuple:
-    """페이지 HTML에서 예약창 상태를 판별한다. 반환: (상태, 판별 근거).
+def _unescape_json_text(html: str) -> str:
+    """HTML 안의 서버 데이터가 JSON 문자열로 한 번 더 이스케이프된 경우를 푼다.
 
-    닫힘 문구를 먼저 본다. 닫힘 화면에도 앱 상태 스크립트(__APOLLO_STATE__)가 함께 내려올 수
-    있어서, 열림 신호보다 닫힘 신호를 우선해야 오판이 없다.
+    플레이스 홈은 `\"naverBooking\":{...}`처럼 백슬래시로 이스케이프된 JSON을 script에
+    넣어 보낸다(2026-12-15 실제 응답 확인). 이스케이프되지 않은 응답에는 영향이 없다.
     """
-    text = html or ""
-    for marker in BOOKING_CLOSED_MARKERS:
-        if marker in text:
-            return STATUS_CLOSED, f"'{marker}' 문구"
-    for marker in BOOKING_OPEN_HEADER_MARKERS:
-        if marker in text:
-            return STATUS_OPEN, f"'{marker}' 문구"
-    for marker in BOOKING_OPEN_STATE_MARKERS:
-        if marker in text:
-            return STATUS_OPEN, f"예약 상태 스크립트({marker})"
-    return STATUS_UNKNOWN, "판별 문구 없음"
+    return (html or "").replace('\\"', '"')
+
+
+def _extract_json_object(text: str, open_index: int):
+    """open_index의 '{'에서 시작하는 JSON 객체를 문자열 경계를 지키며 잘라낸다."""
+    depth = 0
+    in_string = False
+    escaped = False
+    for i in range(open_index, len(text)):
+        ch = text[i]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return text[open_index:i + 1]
+    return None
+
+
+def _valid_booking_value(value) -> str:
+    """bookingBusinessId / naverBookingUrl 값이 실제로 채워졌는지 본다.
+
+    None·번 문자열·문자열 'null'은 값이 없는 것으로 처리한다.
+    """
+    if value is None or isinstance(value, bool):
+        return ""
+    if isinstance(value, (int, float)):
+        return str(value)
+    if isinstance(value, str):
+        out = value.strip()
+        if out and out.lower() not in ("null", "none", "undefined"):
+            return out
+    return ""
+
+
+def _booking_fields_by_regex(chunk: str) -> dict:
+    """naverBooking 객체를 json.loads로 못 풀 때 필드만 정규식으로 건어진다."""
+    data = {}
+    for name, pattern in BOOKING_FIELD_RES.items():
+        match = pattern.search(chunk or "")
+        if not match:
+            continue
+        raw = match.group(1).strip()
+        if raw == "null":
+            data[name] = None
+        elif raw.startswith('"'):
+            data[name] = raw.strip('"')
+        else:
+            data[name] = raw
+    return data
+
+
+def parse_naver_booking(html) -> list:
+    """HTML에서 naverBooking 객체를 모두 찾아 dict 목록으로 돌려준다. 없으면 빈 목록."""
+    text = _unescape_json_text(html)
+    found = []
+    for match in NAVER_BOOKING_RE.finditer(text):
+        chunk = _extract_json_object(text, match.end() - 1)
+        if not chunk:
+            continue
+        try:
+            data = json.loads(chunk)
+        except ValueError:
+            data = _booking_fields_by_regex(chunk)
+        if isinstance(data, dict):
+            found.append(data)
+    return found
+
+
+def judge_booking(objects: list) -> tuple:
+    """naverBooking 객체들로 예약창 상태를 판별한다. 반환: (상태, 근거).
+
+    플레이스에 예약 버튼이 붙는 조건과 같은 값(bookingBusinessId)을 본다.
+    하나라도 값이 채워져 있으면 열림 — 알림을 놓치는 쪽이 더 큰 손실이다.
+    객체는 있는데 값이 모두 null이면 닫힘.
+    객체 자체가 없으면 차단·구조 변경으로 보고 확인 불가(닫힘으로 단정하지 않는다).
+    """
+    if not objects:
+        return STATUS_UNKNOWN, "플레이스 예약 데이터(naverBooking) 미노출 — 차단·구조 변경 의심"
+
+    for data in objects:
+        business_id = _valid_booking_value(data.get("bookingBusinessId"))
+        if business_id:
+            return STATUS_OPEN, f"bookingBusinessId={business_id}"
+    for data in objects:
+        booking_url = _valid_booking_value(data.get("naverBookingUrl"))
+        if booking_url:
+            return STATUS_OPEN, f"naverBookingUrl={booking_url}"
+
+    buttons = [str(data.get("bookingButtonName")) for data in objects
+               if data.get("bookingButtonName")]
+    extra = f", bookingButtonName={buttons[0]!r}" if buttons else ""
+    return STATUS_CLOSED, f"bookingBusinessId=null{extra}"
+
+
+def page_status_marker(html) -> tuple:
+    """플레이스 홈 HTML에서 예약창 상태를 판별한다. 반환: (상태, 판별 근거)."""
+    return judge_booking(parse_naver_booking(html))
 
 
 def parse_page_status(html) -> str:
@@ -685,7 +801,7 @@ def _status_result(status: str, reason: str = "") -> dict:
 
 
 def fetch_booking_status(opener=None, timeout=None, url: str = None) -> dict:
-    """상품 페이지 HTML을 1회 GET 해 예약창 상태를 돌려준다.
+    """플레이스 홈 HTML을 1회 GET 해 예약창 상태를 돌려준다.
 
     반환: {"status": open/closed/unknown, "reason": 판별 근거, "checked_at": 시각}
     이 함수는 절대 예외를 올리지 않는다. 확인에 실패해도 취소표 알림은 그대로 나가야 한다.
