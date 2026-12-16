@@ -6,6 +6,7 @@
 
 import contextlib
 import gzip
+import http.client
 import io
 import json
 import os
@@ -14,6 +15,7 @@ import tempfile
 import unittest
 import urllib.error
 from datetime import date, datetime, timedelta
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -559,7 +561,11 @@ class OpenMessageTests(unittest.TestCase):
         self.assertIn(f"모바일 홈: {check.PLACE_MOBILE_HOME_URL}", text)
         self.assertIn(self.AT, text)
         # 상태는 제목 바로 밑줄에 온다(상단 표시).
-        self.assertEqual(text.splitlines()[1], check.STATUS_LABELS[check.STATUS_OPEN])
+        lines = text.splitlines()
+        self.assertEqual(lines[0],
+                         "🔔 대추밭백한의원 예약 가능 날짜가 새로 열렸습니다 (1건) · 2027-01-14 (목)")
+        self.assertEqual(lines[1], f"바로 예약: {check.CALENDAR_URL}?startDate=2027-01-14")
+        self.assertEqual(lines[2], check.STATUS_LABELS[check.STATUS_OPEN])
 
     def test_closed_status_wording(self):
         text = check.build_open_message(["2027-01-14"], self.AT, check.STATUS_CLOSED)
@@ -654,6 +660,16 @@ class WatchTests(StateDirMixin, unittest.TestCase):
                   page_status_result=None):
         sent = []
         self.probes = []
+        self.edits = []
+
+        def notify(text):
+            sent.append(text)
+            return len(sent)  # sendMessage result.message_id 역할
+
+        def edit(message_id, text):
+            self.edits.append((message_id, text))
+            sent[message_id - 1] = text
+            return True
 
         def probe():
             self.probes.append(1)
@@ -667,7 +683,8 @@ class WatchTests(StateDirMixin, unittest.TestCase):
             state,
             test_notify,
             fetch=lambda start, end: body,
-            notify=sent.append,
+            notify=notify,
+            edit=edit,
             today=self.TODAY,
             now=self.NOW,
             sleep=lambda seconds: None,
@@ -869,12 +886,21 @@ class WatchSlotTimeTests(StateDirMixin, unittest.TestCase):
         entries.append(utc_slot("2027-01-14T06:00:00Z", True))  # 15:00 KST
         fetches = []
         sent = []
+
+        def notify(text):
+            sent.append(text)
+            return len(sent)
+
+        def edit(message_id, text):
+            sent[message_id - 1] = text
+            return True
+
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
             check.run_watch(
                 {"available_dates": []}, False,
                 fetch=lambda s, e: (fetches.append((s, e)), body_of(entries))[1],
-                notify=sent.append, today=self.TODAY, now=self.NOW,
+                notify=notify, edit=edit, today=self.TODAY, now=self.NOW,
                 sleep=lambda seconds: None,
                 page_status=lambda: {"status": check.STATUS_OPEN, "reason": "테스트"},
             )
@@ -917,7 +943,17 @@ class WatchWindowOpenTests(StateDirMixin, unittest.TestCase):
         """statuses: 회차별로 돌려줄 예약창 상태 목록(마지막 값은 계속 반복)."""
         sent = []
         probes = []
+        self.edits = []
         seq = list(statuses)
+
+        def notify(text):
+            sent.append(text)
+            return len(sent)
+
+        def edit(message_id, text):
+            self.edits.append((message_id, text))
+            sent[message_id - 1] = text
+            return True
 
         def probe():
             probes.append(1)
@@ -929,7 +965,8 @@ class WatchWindowOpenTests(StateDirMixin, unittest.TestCase):
             code = check.run_watch(
                 state, test_notify,
                 fetch=lambda s, e: body,
-                notify=sent.append,
+                notify=notify,
+                edit=edit,
                 today=self.TODAY,
                 now=self.NOW,
                 sleep=lambda seconds: None,
@@ -1257,6 +1294,610 @@ class WatchSlotTests(StateDirMixin, unittest.TestCase):
         self.assertIn("[차단/보류]", text)
         self.assertIn("차단/오류 1회", text)
         self.assertEqual(self.read_state(), before)
+
+
+# ---------------------------------------------------------------------------
+# 선발송 → editMessageText 상태 갱신
+# ---------------------------------------------------------------------------
+class FakeUrlResponse:
+    def __init__(self, payload):
+        self._body = json.dumps(payload).encode("utf-8")
+
+    def read(self):
+        return self._body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc_info):
+        return False
+
+
+class TelegramApiTests(unittest.TestCase):
+    ENV = {"TELEGRAM_BOT_TOKEN": "test-token", "TELEGRAM_CHAT_ID": "test-chat"}
+
+    def test_extract_message_id_from_send_response(self):
+        self.assertEqual(check._extract_message_id({"ok": True, "result": {"message_id": 42}}),
+                         42)
+        self.assertEqual(check._extract_message_id({"ok": True, "result": {}}), None)
+        self.assertIsNone(check._extract_message_id(None))
+
+    def test_send_telegram_returns_message_id(self):
+        captured = []
+
+        def fake_urlopen(req, timeout=None):
+            captured.append(req)
+            return FakeUrlResponse({"ok": True, "result": {"message_id": 777}})
+
+        with mock.patch.dict(os.environ, self.ENV), \
+                mock.patch.object(check.urllib.request, "urlopen", fake_urlopen):
+            message_id = check.send_telegram("hello")
+        self.assertEqual(message_id, 777)
+        self.assertIn("/sendMessage", captured[0].full_url)
+
+    def test_edit_telegram_posts_edit_message_text(self):
+        captured = []
+
+        def fake_urlopen(req, timeout=None):
+            captured.append(req)
+            return FakeUrlResponse({"ok": True, "result": {"message_id": 777}})
+
+        with mock.patch.dict(os.environ, self.ENV), \
+                mock.patch.object(check.urllib.request, "urlopen", fake_urlopen):
+            ok = check.edit_telegram(777, "updated")
+        self.assertTrue(ok)
+        self.assertIn("/editMessageText", captured[0].full_url)
+        body = captured[0].data.decode("utf-8")
+        self.assertIn("message_id=777", body)
+        self.assertIn("updated", body)
+
+    def test_edit_telegram_http_error_returns_false_without_raising(self):
+        def fake_urlopen(req, timeout=None):
+            raise urllib.error.HTTPError(req.full_url, 400, "Bad Request", {},
+                                         io.BytesIO(b'{"ok":false,"description":"bad"}'))
+
+        with mock.patch.dict(os.environ, self.ENV), \
+                mock.patch.object(check.urllib.request, "urlopen", fake_urlopen):
+            self.assertFalse(check.edit_telegram(777, "updated"))
+
+    def test_edit_telegram_timeout_returns_false_without_raising(self):
+        def fake_urlopen(req, timeout=None):
+            raise TimeoutError("timed out")
+
+        with mock.patch.dict(os.environ, self.ENV), \
+                mock.patch.object(check.urllib.request, "urlopen", fake_urlopen):
+            self.assertFalse(check.edit_telegram(777, "updated"))
+
+
+class PreSendEditTests(StateDirMixin, unittest.TestCase):
+    TODAY = date(2026, 12, 15)
+    NOW = datetime(2026, 12, 15, 8, 0, 0)
+
+    def fresh_body(self):
+        start, end = check.watch_window(self.TODAY)
+        entries = closed_days(start, end, skip=("2027-01-14",))
+        entries.append(utc_slot("2027-01-14T06:00:00Z", True))  # 15:00 KST
+        return body_of(entries)
+
+    def test_send_happens_before_probe_then_edit_replaces_status_line(self):
+        events = []
+        sent = []
+        edits = []
+
+        def notify(text):
+            events.append("send")
+            sent.append(text)
+            return 123
+
+        def probe():
+            events.append("probe")
+            # 상태 조회 시점에는 1차 메시지가 이미 나가 있고, 임시 표기가 보여야 한다.
+            self.assertIn(check.PENDING_LABEL, sent[0])
+            self.assertNotIn(check.STATUS_LABELS[check.STATUS_OPEN], sent[0])
+            return {"status": check.STATUS_OPEN, "reason": "테스트"}
+
+        def edit(message_id, text):
+            events.append("edit")
+            edits.append((message_id, text))
+            sent[0] = text
+            return True
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            code = check.run_watch(
+                {"available_dates": []}, False,
+                fetch=lambda s, e: self.fresh_body(), notify=notify, edit=edit,
+                today=self.TODAY, now=self.NOW, sleep=lambda seconds: None,
+                page_status=probe,
+            )
+        self.assertEqual(code, 0)
+        self.assertEqual(events, ["send", "probe", "edit"])
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(edits[0][0], 123)
+        self.assertNotIn(check.PENDING_LABEL, sent[0])
+        lines = sent[0].splitlines()
+        self.assertIn("2027-01-14 (목) · 15:00", lines[0])
+        self.assertEqual(lines[1], f"바로 예약: {check.CALENDAR_URL}?startDate=2027-01-14")
+        self.assertEqual(lines[2], check.STATUS_LABELS[check.STATUS_OPEN])
+        saved = self.read_state()
+        self.assertEqual(saved["available_dates"], ["2027-01-14"])
+        self.assertEqual(saved["page_status"], check.STATUS_OPEN)
+        self.assertEqual(saved["available_since"], "2026-12-15T08:00:00+09:00")
+        log = buf.getvalue()
+        self.assertIn("[알림] 새로 열린 날짜 1건: 2027-01-14 (목) · 15:00", log)
+
+    def test_probe_timeout_edits_to_unknown_and_keeps_alert(self):
+        sent = []
+        edits = []
+
+        def notify(text):
+            sent.append(text)
+            return 55
+
+        def probe():
+            raise TimeoutError("timed out")
+
+        def edit(message_id, text):
+            edits.append((message_id, text))
+            sent[0] = text
+            return True
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            code = check.run_watch(
+                {"available_dates": []}, False,
+                fetch=lambda s, e: self.fresh_body(), notify=notify, edit=edit,
+                today=self.TODAY, now=self.NOW, sleep=lambda seconds: None,
+                page_status=probe,
+            )
+        self.assertEqual(code, 0)
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(len(edits), 1)
+        self.assertIn(check.STATUS_LABELS[check.STATUS_UNKNOWN], sent[0])
+        self.assertNotIn(check.PENDING_LABEL, sent[0])
+        self.assertEqual(self.read_state()["page_status"], check.STATUS_UNKNOWN)
+        self.assertIn("[예약창] 상태 unknown", buf.getvalue())
+
+    def test_edit_exception_does_not_kill_watch(self):
+        sent = []
+
+        def notify(text):
+            sent.append(text)
+            return 77
+
+        def edit(message_id, text):
+            raise RuntimeError("edit failed")
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            code = check.run_watch(
+                {"available_dates": []}, False,
+                fetch=lambda s, e: self.fresh_body(), notify=notify, edit=edit,
+                today=self.TODAY, now=self.NOW, sleep=lambda seconds: None,
+                page_status=lambda: {"status": check.STATUS_CLOSED, "reason": "테스트"},
+            )
+        self.assertEqual(code, 0)
+        self.assertEqual(len(sent), 1)
+        self.assertIn(check.PENDING_LABEL, sent[0])  # 1차 메시지는 그대로 남는다
+        self.assertIn("상태 줄 갱신 실패", buf.getvalue())
+        saved = self.read_state()
+        self.assertEqual(saved["available_dates"], ["2027-01-14"])
+        self.assertEqual(saved["page_status"], check.STATUS_CLOSED)
+
+    def test_edit_returning_false_is_logged_and_does_not_kill_watch(self):
+        sent = []
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            code = check.run_watch(
+                {"available_dates": []}, False,
+                fetch=lambda s, e: self.fresh_body(),
+                notify=lambda text: (sent.append(text), 88)[1],
+                edit=lambda message_id, text: False,
+                today=self.TODAY, now=self.NOW, sleep=lambda seconds: None,
+                page_status=lambda: {"status": check.STATUS_OPEN, "reason": "테스트"},
+            )
+        self.assertEqual(code, 0)
+        self.assertEqual(len(sent), 1)
+        self.assertIn("상태 줄 갱신 실패", buf.getvalue())
+        self.assertEqual(self.read_state()["page_status"], check.STATUS_OPEN)
+
+    def test_missing_message_id_skips_edit_but_still_probes_and_saves(self):
+        sent = []
+        probes = []
+        edits = []
+
+        def probe():
+            probes.append(1)
+            return {"status": check.STATUS_OPEN, "reason": "테스트"}
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            code = check.run_watch(
+                {"available_dates": []}, False,
+                fetch=lambda s, e: self.fresh_body(), notify=lambda text: (sent.append(text), None)[1],
+                edit=lambda message_id, text: edits.append((message_id, text)) or True,
+                today=self.TODAY, now=self.NOW, sleep=lambda seconds: None,
+                page_status=probe,
+            )
+        self.assertEqual(code, 0)
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(len(probes), 1)
+        self.assertEqual(edits, [])
+        self.assertIn("message_id", buf.getvalue())
+        self.assertEqual(self.read_state()["page_status"], check.STATUS_OPEN)
+
+    def test_window_open_transition_still_probes_before_sending_and_never_edits(self):
+        start, end = check.watch_window(self.TODAY)
+        day = "2026-12-19"
+        body = body_for(start, end, bookable_days=[day])
+        state = {
+            "available_dates": [day],
+            "window_start": start.isoformat(),
+            "window_end": end.isoformat(),
+            "page_status": check.STATUS_CLOSED,
+            "available_since": "2026-12-15T07:00:00+09:00",
+        }
+        events = []
+        sent = []
+        edits = []
+
+        def notify(text):
+            events.append("send")
+            sent.append(text)
+            return 200
+
+        def edit(message_id, text):
+            events.append("edit")
+            edits.append((message_id, text))
+            return True
+
+        def probe():
+            events.append("probe")
+            return {"status": check.STATUS_OPEN, "reason": "테스트"}
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            code = check.run_watch(
+                state, False, fetch=lambda s, e: body, notify=notify, edit=edit,
+                today=self.TODAY, now=self.NOW, sleep=lambda seconds: None,
+                page_status=probe,
+            )
+        self.assertEqual(code, 0)
+        self.assertEqual(events, ["probe", "send"])
+        self.assertEqual(len(sent), 1)
+        self.assertIn("🟢 예약창 열림 전환", sent[0])
+        self.assertNotIn(check.PENDING_LABEL, sent[0])
+        self.assertEqual(edits, [])
+        saved = self.read_state()
+        self.assertEqual(saved["page_status"], check.STATUS_OPEN)
+        self.assertEqual(saved["available_since"], "2026-12-15T07:00:00+09:00")
+
+    def test_pending_message_layout_puts_core_info_in_top_two_lines(self):
+        text = check.build_open_message(
+            ["2027-01-14"], "2026-12-15T23:10:00+09:00", check.STATUS_PENDING,
+            {"2027-01-14": ["15:00"]},
+        )
+        lines = text.splitlines()
+        self.assertIn("2027-01-14 (목) · 15:00", lines[0])
+        self.assertEqual(lines[1], f"바로 예약: {check.CALENDAR_URL}?startDate=2027-01-14")
+        self.assertEqual(lines[2], check.PENDING_LABEL)
+
+
+# ---------------------------------------------------------------------------
+# HTTP Keep-Alive 연결 재사용 · 끊김 재연결
+# ---------------------------------------------------------------------------
+class FakeHttpResponse:
+    def __init__(self, status=200, body=b"{}", headers=None, will_close=False):
+        self.status = status
+        self._body = body
+        self._headers = headers or [("Content-Type", "application/json; charset=utf-8")]
+        self.will_close = will_close
+
+    def getheaders(self):
+        return list(self._headers)
+
+    def read(self):
+        return self._body
+
+
+class RaiseOnRequest:
+    def __init__(self, exc):
+        self.exc = exc
+
+
+class FakeHttpsConnection:
+    def __init__(self, script, host, port, timeout):
+        self.script = list(script)
+        self.host = host
+        self.port = port
+        self.timeout = timeout
+        self.requests = []
+        self.close_calls = 0
+
+    def request(self, method, path, body=None, headers=None):
+        if self.script and isinstance(self.script[0], RaiseOnRequest):
+            raise self.script.pop(0).exc
+        self.requests.append({
+            "method": method, "path": path, "body": body, "headers": dict(headers or {}),
+        })
+
+    def getresponse(self):
+        item = self.script.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        if isinstance(item, dict):
+            return FakeHttpResponse(**item)
+        return item
+
+    def close(self):
+        self.close_calls += 1
+
+
+class ScriptedConnectionFactory:
+    def __init__(self, scripts):
+        self.scripts = list(scripts)
+        self.created = []
+
+    def __call__(self, host, port, timeout=None):
+        script = self.scripts.pop(0) if self.scripts else []
+        conn = FakeHttpsConnection(script, host, port, timeout)
+        self.created.append(conn)
+        return conn
+
+
+class KeepAliveSessionTests(unittest.TestCase):
+    def make_session(self, factory):
+        return check.CalendarHttpSession(
+            "m.booking.naver.com", 443, "/graphql?opName=hourlySchedule",
+            timeout=5, connection_factory=factory,
+        )
+
+    def test_three_requests_reuse_one_connection(self):
+        factory = ScriptedConnectionFactory([[
+            {"status": 200, "body": b"one"},
+            {"status": 200, "body": b"two"},
+            {"status": 200, "body": b"three"},
+        ]])
+        session = self.make_session(factory)
+        bodies = [session.post(b"{}", {"Connection": "keep-alive"})[2]
+                  for _ in range(3)]
+        self.assertEqual(bodies, [b"one", b"two", b"three"])
+        self.assertEqual(len(factory.created), 1)
+        self.assertEqual(session.connections_created, 1)
+        self.assertEqual(session.reuses, 2)
+        self.assertEqual(session.requests_sent, 3)
+        self.assertEqual(session.reconnects, 0)
+        self.assertEqual(len(factory.created[0].requests), 3)
+        self.assertIn("새 연결 1회", session.stats_line())
+        self.assertIn("재사용 2회", session.stats_line())
+        session.close()
+        self.assertGreaterEqual(factory.created[0].close_calls, 1)
+
+    def test_remote_disconnected_reconnects_and_retries_once(self):
+        factory = ScriptedConnectionFactory([
+            [{"status": 200, "body": b"first"},
+             http.client.RemoteDisconnected("remote closed")],
+            [{"status": 200, "body": b"second"}],
+        ])
+        session = self.make_session(factory)
+        self.assertEqual(session.post(b"{}", {})[2], b"first")
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            status, _, body = session.post(b"{}", {})
+        self.assertEqual(status, 200)
+        self.assertEqual(body, b"second")
+        self.assertEqual(len(factory.created), 2)
+        self.assertEqual(session.connections_created, 2)
+        self.assertEqual(session.reconnects, 1)
+        self.assertEqual(session.requests_sent, 2)
+        self.assertIn("재시도", buf.getvalue())
+
+    def test_broken_pipe_on_request_reconnects_and_retries(self):
+        factory = ScriptedConnectionFactory([
+            [{"status": 200, "body": b"first"},
+             RaiseOnRequest(BrokenPipeError("broken pipe"))],
+            [{"status": 200, "body": b"second"}],
+        ])
+        session = self.make_session(factory)
+        self.assertEqual(session.post(b"{}", {})[2], b"first")
+        with contextlib.redirect_stdout(io.StringIO()) as buf:
+            self.assertEqual(session.post(b"{}", {})[2], b"second")
+        self.assertEqual(session.connections_created, 2)
+        self.assertEqual(session.reconnects, 1)
+        self.assertIn("재시도", buf.getvalue())
+
+    def test_two_consecutive_failures_raise_last_error(self):
+        factory = ScriptedConnectionFactory([
+            [ConnectionResetError("reset")],
+            [OSError("down")],
+        ])
+        session = self.make_session(factory)
+        with contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(OSError):
+                session.post(b"{}", {})
+        self.assertEqual(session.connections_created, 2)
+        self.assertEqual(session.reconnects, 1)
+
+    def test_connection_close_response_is_dropped_for_next_request(self):
+        factory = ScriptedConnectionFactory([
+            [{"status": 200, "body": b"a", "will_close": True}],
+            [{"status": 200, "body": b"b"}],
+        ])
+        session = self.make_session(factory)
+        self.assertEqual(session.post(b"{}", {})[2], b"a")
+        self.assertEqual(session.post(b"{}", {})[2], b"b")
+        self.assertEqual(len(factory.created), 2)
+        self.assertEqual(session.reuses, 0)
+
+    def test_fetch_calendar_uses_session_and_keep_alive_header(self):
+        factory = ScriptedConnectionFactory([[
+            {"status": 200, "body": b'{"ok":true}',
+             "headers": [("Content-Type", "application/json; charset=utf-8")]},
+        ]])
+        session = self.make_session(factory)
+        result = check.fetch_calendar(DEC, JAN_END, session=session)
+        self.assertEqual(result, '{"ok":true}')
+        request = factory.created[0].requests[0]
+        self.assertEqual(request["method"], "POST")
+        self.assertEqual(request["path"], "/graphql?opName=hourlySchedule")
+        self.assertEqual(request["headers"]["Connection"], "keep-alive")
+        self.assertIn(b"scheduleParams", request["body"])
+
+    def test_fetch_calendar_maps_http_error_and_network_error(self):
+        factory = ScriptedConnectionFactory([[
+            {"status": 429, "body": "too many".encode("utf-8"),
+             "headers": [("Content-Type", "text/plain; charset=utf-8")]},
+        ]])
+        session = self.make_session(factory)
+        with self.assertRaises(check.CalendarFetchError) as ctx:
+            check.fetch_calendar(DEC, JAN_END, session=session)
+        self.assertEqual(ctx.exception.status, 429)
+        self.assertIn("too many", ctx.exception.detail)
+
+        factory = ScriptedConnectionFactory([
+            [ConnectionResetError("reset")], [OSError("down")],
+        ])
+        session = self.make_session(factory)
+        with contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(check.CalendarFetchError) as ctx:
+                check.fetch_calendar(DEC, JAN_END, session=session)
+        self.assertIn("요청 실패", ctx.exception.reason)
+
+
+# ---------------------------------------------------------------------------
+# 취소표 수명(TTL) · 분석용 로그 계측
+# ---------------------------------------------------------------------------
+class InstrumentationTests(StateDirMixin, unittest.TestCase):
+    TODAY = date(2026, 12, 15)  # 화요일
+    NOW = datetime(2026, 12, 15, 8, 0, 0)
+    EPOCH = 1_700_000_040.0  # % 20 == 0
+
+    def test_ttl_is_logged_when_available_drops_to_zero(self):
+        start, end = check.watch_window(self.TODAY)
+        self.write_state({
+            "available_dates": ["2026-12-19"],
+            "window_start": start.isoformat(),
+            "window_end": end.isoformat(),
+            "page_status": check.STATUS_OPEN,
+            "available_since": "2026-12-15T07:55:00+09:00",
+        })
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            code = check.run_watch(
+                check.load_watch_state(), False,
+                fetch=lambda s, e: body_for(s, e), notify=lambda text: 1,
+                edit=lambda message_id, text: True,
+                today=self.TODAY, now=self.NOW, sleep=lambda seconds: None,
+                page_status=lambda: {"status": check.STATUS_UNKNOWN, "reason": "테스트"},
+            )
+        self.assertEqual(code, 0)
+        log = buf.getvalue()
+        self.assertIn("[수명] 취소표 유지 종료(0건): 5분 0초 (300초) 유지", log)
+        self.assertIn("최초 감지 2026-12-15T07:55:00+09:00", log)
+        saved = self.read_state()
+        self.assertEqual(saved["available_dates"], [])
+        self.assertIsNone(saved["available_since"])
+        self.assertIsNone(saved["page_status"])
+
+    def test_available_since_is_preserved_while_slots_remain(self):
+        start, end = check.watch_window(self.TODAY)
+        body = body_for(start, end, bookable_days=["2026-12-17"])
+        self.write_state({
+            "available_dates": ["2026-12-17"],
+            "window_start": start.isoformat(),
+            "window_end": end.isoformat(),
+            "page_status": check.STATUS_OPEN,
+            "available_since": "2026-12-15T07:50:00+09:00",
+        })
+        with contextlib.redirect_stdout(io.StringIO()) as buf:
+            code = check.run_watch(
+                check.load_watch_state(), False, fetch=lambda s, e: body,
+                notify=lambda text: 1, edit=lambda message_id, text: True,
+                today=self.TODAY, now=self.NOW, sleep=lambda seconds: None,
+                page_status=lambda: {"status": check.STATUS_OPEN, "reason": "테스트"},
+            )
+        self.assertEqual(code, 0)
+        saved = self.read_state()
+        self.assertEqual(saved["available_dates"], ["2026-12-17"])
+        self.assertEqual(saved["available_since"], "2026-12-15T07:50:00+09:00")
+        self.assertIn("취소표 유지 시작 2026-12-15T07:50:00+09:00", buf.getvalue())
+
+    def test_legacy_state_without_since_starts_record_on_available(self):
+        start, end = check.watch_window(self.TODAY)
+        body = body_for(start, end, bookable_days=["2026-12-17"])
+        self.write_state({
+            "available_dates": ["2026-12-17"],
+            "window_start": start.isoformat(),
+            "window_end": end.isoformat(),
+            "page_status": check.STATUS_OPEN,
+        })
+        with contextlib.redirect_stdout(io.StringIO()):
+            check.run_watch(
+                check.load_watch_state(), False, fetch=lambda s, e: body,
+                notify=lambda text: 1, edit=lambda message_id, text: True,
+                today=self.TODAY, now=self.NOW, sleep=lambda seconds: None,
+                page_status=lambda: {"status": check.STATUS_OPEN, "reason": "테스트"},
+            )
+        self.assertEqual(self.read_state()["available_since"],
+                         "2026-12-15T08:00:00+09:00")
+
+    def test_instrumentation_line_has_kst_band_dday_slot_offset_and_api_time(self):
+        start, end = check.watch_window(self.TODAY)
+        body = body_for(start, end, bookable_days=["2026-12-17"])
+        self.write_state({
+            "available_dates": ["2026-12-17"],
+            "window_start": start.isoformat(),
+            "window_end": end.isoformat(),
+            "page_status": check.STATUS_OPEN,
+            "available_since": "2026-12-15T07:50:00+09:00",
+        })
+        clock = FakeClock(self.EPOCH)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            code = check.run_watch(
+                check.load_watch_state(), False, fetch=lambda s, e: body,
+                notify=lambda text: 1, edit=lambda message_id, text: True,
+                today=self.TODAY, now=self.NOW, sleep=clock.sleep,
+                slot_offset=7, align=True, wall_clock=clock.wall,
+                page_status=lambda: {"status": check.STATUS_OPEN, "reason": "테스트"},
+            )
+        self.assertEqual(code, 0)
+        log = buf.getvalue()
+        self.assertIn("[계측]", log)
+        self.assertIn("2026-12-15 08:00:00 KST (화요일 08시대)", log)
+        self.assertIn("SLOT_OFFSET=7초", log)
+        self.assertIn("page_status=open", log)
+        self.assertIn("대상 날짜 2026-12-17(D-2)", log)
+        self.assertRegex(log, r"API 응답 \d+\.\d{2}초")
+        self.assertIn("[요약] API 응답 시간:", log)
+
+    def test_fresh_alert_records_available_since_and_metrics(self):
+        start, end = check.watch_window(self.TODAY)
+        entries = closed_days(start, end, skip=("2027-01-14",))
+        entries.append(utc_slot("2027-01-14T06:00:00Z", True))
+        sent = []
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            code = check.run_watch(
+                {"available_dates": []}, False, fetch=lambda s, e: body_of(entries),
+                notify=lambda text: (sent.append(text), 1)[1],
+                edit=lambda message_id, text: sent.__setitem__(0, text) or True,
+                today=self.TODAY, now=self.NOW, sleep=lambda seconds: None,
+                page_status=lambda: {"status": check.STATUS_OPEN, "reason": "테스트"},
+            )
+        self.assertEqual(code, 0)
+        saved = self.read_state()
+        self.assertEqual(saved["available_since"], "2026-12-15T08:00:00+09:00")
+        log = buf.getvalue()
+        self.assertIn("page_status=open", log)
+        self.assertIn("2027-01-14(D-30)", log)
+
+    def test_d_day_and_duration_formatters(self):
+        self.assertEqual(check.d_day_label("2026-12-15", self.TODAY), "2026-12-15(D-DAY)")
+        self.assertEqual(check.d_day_label("2026-12-17", self.TODAY), "2026-12-17(D-2)")
+        self.assertEqual(check.d_day_label("2026-12-14", self.TODAY), "2026-12-14(D+1)")
+        self.assertEqual(check.format_duration(45), "45초")
+        self.assertEqual(check.format_duration(300), "5분 0초 (300초)")
+        self.assertEqual(check.format_duration(3725), "1시간 2분 5초 (3725초)")
 
 
 if __name__ == "__main__":

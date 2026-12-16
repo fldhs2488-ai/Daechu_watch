@@ -63,6 +63,7 @@ watch.yml과의 호환
 """
 
 import gzip
+import http.client
 import json
 import os
 import re
@@ -101,6 +102,9 @@ BOOKING_STATUS_TIMEOUT_S = 4.0
 STATUS_OPEN = "open"
 STATUS_CLOSED = "closed"
 STATUS_UNKNOWN = "unknown"
+# 새 날짜 선발송 메시지에 먼저 넣는 임시 표기. 플레이스 홈 확인이 끝나면 editMessageText로 바꾼다.
+STATUS_PENDING = "pending"
+PENDING_LABEL = "⏳ 예약창 상태 확인 중..."
 
 # 알림에 그대로 쓰는 상태 문구.
 STATUS_LABELS = {
@@ -395,6 +399,56 @@ def date_link(day_iso: str) -> str:
     return f"{CALENDAR_URL}?startDate={day_iso}"
 
 
+def as_kst(value: datetime) -> datetime:
+    """naive datetime은 이미 한국시간으로 보고 aware KST로 맞춘다(로그 · 상태 기록용)."""
+    if value.tzinfo is None:
+        return value.replace(tzinfo=KST)
+    return value.astimezone(KST)
+
+
+def kst_iso(value: datetime) -> str:
+    return as_kst(value).isoformat(timespec="seconds")
+
+
+def parse_kst_datetime(text):
+    """상태 파일에 저장한 ISO 시각을 aware KST datetime으로 읽는다. 해석 불가면 None."""
+    if not isinstance(text, str) or not text.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(text.strip())
+    except ValueError:
+        return None
+    return as_kst(parsed)
+
+
+def format_duration(seconds: float) -> str:
+    """유지 시간을 '45초' / '2분 5초 (125초)'처럼 읽기 쉽게 적는다."""
+    total = max(0, int(round(seconds)))
+    if total < 60:
+        return f"{total}초"
+    minutes, sec = divmod(total, 60)
+    if minutes < 60:
+        return f"{minutes}분 {sec}초 ({total}초)"
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours}시간 {minutes}분 {sec}초 ({total}초)"
+
+
+def d_day_label(day_iso: str, today: date) -> str:
+    """'2026-12-17' → '2026-12-17(D-1)' (today 기준 대상 날짜 D-day)."""
+    try:
+        target = datetime.strptime(day_iso, "%Y-%m-%d").date()
+    except (TypeError, ValueError):
+        return str(day_iso)
+    delta = (target - today).days
+    if delta == 0:
+        tag = "D-DAY"
+    elif delta > 0:
+        tag = f"D-{delta}"
+    else:
+        tag = f"D+{-delta}"
+    return f"{day_iso}({tag})"
+
+
 # ---------------------------------------------------------------------------
 # 상태 파일
 # ---------------------------------------------------------------------------
@@ -405,14 +459,17 @@ def load_watch_state() -> dict:
             data = json.load(fp)
     except FileNotFoundError:
         print(f"[상태] 이전 상태 파일이 없습니다({STATE_PATH}). 빈 상태에서 시작합니다.")
-        return {"available_dates": [], "window_start": None, "window_end": None}
+        return {"available_dates": [], "window_start": None, "window_end": None,
+                "available_since": None}
     except (OSError, ValueError) as exc:
         print(f"[상태] 상태 파일을 읽지 못했습니다({short_error(exc)}). 빈 상태에서 시작합니다.")
-        return {"available_dates": [], "window_start": None, "window_end": None}
+        return {"available_dates": [], "window_start": None, "window_end": None,
+                "available_since": None}
 
     if not isinstance(data, dict):
         print("[상태] 상태 파일 형식이 올바르지 않아 빈 상태에서 시작합니다.")
-        return {"available_dates": [], "window_start": None, "window_end": None}
+        return {"available_dates": [], "window_start": None, "window_end": None,
+                "available_since": None}
 
     dates = data.get("available_dates")
     if not isinstance(dates, list):
@@ -426,11 +483,16 @@ def load_watch_state() -> dict:
         # 예전 상태 파일에는 이 기록이 없다. '기록 없음'(None)으로 두면 다음 관찰에서
         # 열림이면 전환 알림, 닫힘이면 조용히 기록만 한다.
         page_status = None
+    available_since = data.get("available_since")
+    if not isinstance(available_since, str) or not available_since.strip() or not clean:
+        # 빈자리가 없으면 유지 시작 기록도 없다. 예전 상태 파일도 여기서 None이 된다.
+        available_since = None
     return {
         "available_dates": clean,
         "window_start": data.get("window_start"),
         "window_end": data.get("window_end"),
         "page_status": page_status,
+        "available_since": available_since,
         "updated_at": data.get("updated_at"),
     }
 
@@ -441,14 +503,43 @@ def save_watch_state(state_payload: dict) -> None:
         with open(STATE_PATH, "w", encoding="utf-8") as fp:
             json.dump(state_payload, fp, ensure_ascii=False, indent=2)
             fp.write("\n")
+        since = state_payload.get("available_since")
+        since_note = f" · 취소표 유지 시작 {since}" if since else ""
         print(
             f"[상태] 저장: 예약 가능 날짜 {len(state_payload.get('available_dates') or [])}건 "
             f"({state_payload.get('window_start')} ~ {state_payload.get('window_end')}) · "
-            f"예약창 {state_payload.get('page_status') or '기록 없음'}"
+            f"예약창 {state_payload.get('page_status') or '기록 없음'}{since_note}"
         )
     except OSError as exc:
         # 상태를 남기지 못하면 다음 실행이 같은 알림을 또 보낼 수 있다. 그래도 감시는 계속한다.
         print(f"[상태] 상태 파일을 쓰지 못했습니다: {short_error(exc)}")
+
+
+def compute_available_since(state: dict, available, stamp_iso: str):
+    """취소표(빈자리) 최초 감지 시각. 빈자리가 이어지면 기존 기록을 그대로 둔다."""
+    if not available:
+        return None
+    existing = state.get("available_since")
+    if existing and state.get("available_dates"):
+        return existing
+    return stamp_iso
+
+
+def log_available_lifetime_end(state: dict, now_dt: datetime) -> None:
+    """빈자리가 0건으로 마감될 때 최초 감지 시각부터의 유지 시간을 로그로 남긴다."""
+    since_raw = state.get("available_since")
+    if not since_raw or not state.get("available_dates"):
+        return
+    since_dt = parse_kst_datetime(since_raw)
+    end_iso = kst_iso(now_dt)
+    if since_dt is None:
+        print(f"[수명] 취소표 유지 종료(0건): 최초 감지 시각 기록을 해석할 수 없음({since_raw})")
+        return
+    seconds = max(0.0, (as_kst(now_dt) - since_dt).total_seconds())
+    print(
+        f"[수명] 취소표 유지 종료(0건): {format_duration(seconds)} 유지 · "
+        f"최초 감지 {since_raw} → 마감 {end_iso}"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -472,31 +563,173 @@ def build_payload(start: date, end: date) -> dict:
     }
 
 
-def fetch_calendar(start: date, end: date, opener=None) -> str:
+class CalendarHttpSession:
+    """달력 GraphQL 요청을 HTTP/1.1 Keep-Alive 연결 하나로 재사용한다.
+
+    표준 라이브러리 http.client.HTTPSConnection을 그대로 쓰므로 추가 패키지가 필요 없다.
+    서버가 유휴 연결을 먼저 끊었거나(RemoteDisconnected 등) 연결 오류가 나면 그 연결을
+    버리고 새 연결로 정확히 1회 재시도한다. 그래서 끊김 때문에 감시가 실패하지 않는다.
+    """
+
+    def __init__(self, host: str, port: int, path: str, timeout: float = HTTP_TIMEOUT_S,
+                 connection_factory=None, use_ssl: bool = True):
+        self.host = host
+        self.port = port
+        self.path = path
+        self.timeout = timeout
+        self.use_ssl = use_ssl
+        if connection_factory is None:
+            connection_factory = (
+                http.client.HTTPSConnection if use_ssl else http.client.HTTPConnection
+            )
+        self.connection_factory = connection_factory
+        self._conn = None
+        self.connections_created = 0
+        self.requests_sent = 0
+        self.reuses = 0
+        self.reconnects = 0
+
+    @classmethod
+    def from_url(cls, url: str, timeout: float = HTTP_TIMEOUT_S, connection_factory=None):
+        parts = urllib.parse.urlsplit(url)
+        use_ssl = (parts.scheme or "https").lower() == "https"
+        port = parts.port or (443 if use_ssl else 80)
+        path = parts.path or "/"
+        if parts.query:
+            path += "?" + parts.query
+        return cls(parts.hostname, port, path, timeout=timeout,
+                   connection_factory=connection_factory, use_ssl=use_ssl)
+
+    def _connect(self):
+        conn = self.connection_factory(self.host, self.port, timeout=self.timeout)
+        self.connections_created += 1
+        return conn
+
+    def _drop(self) -> None:
+        conn = self._conn
+        self._conn = None
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def close(self) -> None:
+        self._drop()
+
+    def post(self, body: bytes, headers: dict):
+        """POST 요청 1회. 반환: (status, 소문자 헤더 dict, 본문 bytes).
+
+        재사용 중인 연결이 끊겼으면 새 연결을 맺어 그 요청을 1회 다시 보낸다.
+        """
+        last_exc = None
+        for attempt in (1, 2):
+            reused = self._conn is not None
+            if reused:
+                self.reuses += 1
+            else:
+                self._conn = self._connect()
+            conn = self._conn
+            try:
+                conn.request("POST", self.path, body=body, headers=headers)
+                response = conn.getresponse()
+                status = response.status
+                response_headers = {
+                    str(key).lower(): value for key, value in response.getheaders()
+                }
+                raw = response.read()
+                will_close = bool(getattr(response, "will_close", False))
+                self.requests_sent += 1
+                if will_close:
+                    # 서버가 Connection: close로 응답했으면 다음 요청은 새 연결로 보낸다.
+                    self._drop()
+                return status, response_headers, raw
+            except (http.client.HTTPException, OSError, TimeoutError) as exc:
+                last_exc = exc
+                self._drop()
+                if attempt == 1:
+                    self.reconnects += 1
+                    print(
+                        f"[연결] 연결 오류({exc.__class__.__name__}: {short_error(exc)}) "
+                        "→ 새 연결로 1회 재시도"
+                    )
+                    continue
+                raise
+        if last_exc is not None:
+            raise last_exc
+
+    def stats_line(self) -> str:
+        return (
+            f"HTTP Keep-Alive: 새 연결 {self.connections_created}회 · "
+            f"재사용 {self.reuses}회 · 재연결 {self.reconnects}회 · 요청 {self.requests_sent}회"
+        )
+
+
+_SHARED_CALENDAR_SESSION = None
+
+
+def shared_calendar_session() -> CalendarHttpSession:
+    """세션을 명시하지 않은 fetch_calendar 호출끼리 연결을 나눠 쓰는 기본 세션."""
+    global _SHARED_CALENDAR_SESSION
+    if _SHARED_CALENDAR_SESSION is None:
+        _SHARED_CALENDAR_SESSION = CalendarHttpSession.from_url(
+            GRAPHQL_URL, timeout=HTTP_TIMEOUT_S
+        )
+    return _SHARED_CALENDAR_SESSION
+
+
+def _charset_from_content_type(value) -> str:
+    if not value:
+        return "utf-8"
+    match = re.search(r"charset\s*=\s*\"?([^\";\s]+)", str(value), re.IGNORECASE)
+    return match.group(1) if match else "utf-8"
+
+
+def fetch_calendar(start: date, end: date, opener=None, session=None) -> str:
     """달력 API를 한 번 호출해 본문 문자열을 돌려준다.
 
-    신뢰할 수 없는 응답(HTTP 오류, 주소 이탈, HTML 차단 페이지)은 CalendarFetchError로 올린다.
+    opener가 있으면 예전처럼 urllib opener를 쓰고, 없으면 Keep-Alive 세션(session)으로
+    HTTPSConnection을 재사용한다. 신뢰할 수 없는 응답(HTTP 오류, 주소 이탈, HTML 차단
+    페이지)은 CalendarFetchError로 올린다.
     """
     payload = json.dumps(build_payload(start, end)).encode("utf-8")
-    request = urllib.request.Request(
-        GRAPHQL_URL, data=payload, headers=REQUEST_HEADERS, method="POST"
-    )
-    open_fn = opener or urllib.request.urlopen
-    try:
-        with open_fn(request, timeout=HTTP_TIMEOUT_S) as response:
-            status = getattr(response, "status", None) or response.getcode()
-            final_url = getattr(response, "geturl", lambda: GRAPHQL_URL)()
-            charset = response.headers.get_content_charset() or "utf-8"
-            body = response.read().decode(charset, "replace")
-    except urllib.error.HTTPError as exc:
-        detail = ""
+    if opener is not None:
+        request = urllib.request.Request(
+            GRAPHQL_URL, data=payload, headers=REQUEST_HEADERS, method="POST"
+        )
+        open_fn = opener
         try:
-            detail = exc.read().decode("utf-8", "replace")[:300]
-        except Exception:
-            pass
-        raise CalendarFetchError(f"HTTP {exc.code}", status=exc.code, detail=detail)
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
-        raise CalendarFetchError(f"요청 실패({short_error(exc)})")
+            with open_fn(request, timeout=HTTP_TIMEOUT_S) as response:
+                status = getattr(response, "status", None) or response.getcode()
+                final_url = getattr(response, "geturl", lambda: GRAPHQL_URL)()
+                charset = response.headers.get_content_charset() or "utf-8"
+                body = response.read().decode(charset, "replace")
+        except urllib.error.HTTPError as exc:
+            detail = ""
+            try:
+                detail = exc.read().decode("utf-8", "replace")[:300]
+            except Exception:
+                pass
+            raise CalendarFetchError(f"HTTP {exc.code}", status=exc.code, detail=detail)
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            raise CalendarFetchError(f"요청 실패({short_error(exc)})")
+    else:
+        session = session or shared_calendar_session()
+        headers = dict(REQUEST_HEADERS)
+        headers["Connection"] = "keep-alive"
+        try:
+            status, response_headers, raw = session.post(payload, headers)
+        except Exception as exc:
+            raise CalendarFetchError(f"요청 실패({short_error(exc)})")
+        charset = _charset_from_content_type(response_headers.get("content-type"))
+        body = raw.decode(charset, "replace")
+        final_url = response_headers.get("location") or GRAPHQL_URL
+        if status is not None and status >= 400:
+            raise CalendarFetchError(f"HTTP {status}", status=status, detail=body[:300])
+        if 300 <= (status or 0) < 400:
+            if "nidlogin" in (final_url or "").lower():
+                raise CalendarFetchError("로그인 화면으로 이동", status=status)
+            raise CalendarFetchError(f"HTTP {status}", status=status, detail=body[:300])
 
     if status is not None and status >= 400:
         raise CalendarFetchError(f"HTTP {status}", status=status)
@@ -689,12 +922,37 @@ def validate_parse(parsed: dict, start: date, end: date) -> None:
 # ---------------------------------------------------------------------------
 # 알림
 # ---------------------------------------------------------------------------
-def send_telegram(text: str) -> bool:
+def _telegram_credentials():
     token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
     chat_id = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
     if not token or not chat_id:
         print("[텔레그램] TELEGRAM_BOT_TOKEN 또는 TELEGRAM_CHAT_ID 시크릿이 설정되지 않았습니다.")
-        return False
+        return None, None
+    return token, chat_id
+
+
+def _extract_message_id(res):
+    """sendMessage 응답 JSON에서 result.message_id를 꺼낸다."""
+    if not isinstance(res, dict):
+        return None
+    result = res.get("result")
+    if not isinstance(result, dict):
+        return None
+    value = result.get("message_id")
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str) and value.strip().isdigit():
+        return int(value.strip())
+    return None
+
+
+def send_telegram(text: str):
+    """텔레그램 sendMessage 1회. 성공하면 message_id(int), 실패하면 None을 돌려준다."""
+    token, chat_id = _telegram_credentials()
+    if not token:
+        return None
 
     url = f"https://api.telegram.org/bot{token}/sendMessage"
     data = urllib.parse.urlencode(
@@ -705,20 +963,77 @@ def send_telegram(text: str) -> bool:
         with urllib.request.urlopen(req, timeout=15) as resp:
             res = json.loads(resp.read().decode("utf-8"))
         ok = bool(res.get("ok"))
-        print(f"[텔레그램] 전송 {'성공' if ok else '실패'} (ok={res.get('ok')})")
-        return ok
-    except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+        message_id = _extract_message_id(res) if ok else None
+        note = f", message_id={message_id}" if message_id is not None else ""
+        print(f"[텔레그램] 전송 {'성공' if ok else '실패'} (ok={res.get('ok')}{note})")
+        return message_id if ok else None
+    except Exception as exc:
         print(f"[텔레그램] 전송 실패: {short_error(exc)}")
+        return None
+
+
+def edit_telegram(message_id, text: str) -> bool:
+    """텔레그램 editMessageText로 이미 보낸 메시지 본문을 갱신한다. 절대 예소를 올리지 않는다."""
+    token, chat_id = _telegram_credentials()
+    if not token or message_id is None:
         return False
+
+    url = f"https://api.telegram.org/bot{token}/editMessageText"
+    data = urllib.parse.urlencode(
+        {
+            "chat_id": chat_id,
+            "message_id": str(message_id),
+            "text": text,
+            "disable_web_page_preview": "true",
+        }
+    ).encode("utf-8")
+    req = urllib.request.Request(url, data=data, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            res = json.loads(resp.read().decode("utf-8"))
+        ok = bool(res.get("ok"))
+        print(
+            f"[텔레그램] 상태 줄 갱신 {'성공' if ok else '실패'} "
+            f"(message_id={message_id}, ok={res.get('ok')})"
+        )
+        return ok
+    except urllib.error.HTTPError as exc:
+        detail = ""
+        try:
+            detail = exc.read().decode("utf-8", "replace")[:200]
+        except Exception:
+            pass
+        print(
+            f"[텔레그램] 상태 줄 갱신 실패: HTTP {exc.code}"
+            + (f" / {detail}" if detail else "")
+        )
+        return False
+    except Exception as exc:
+        print(f"[텔레그램] 상태 줄 갱신 실패: {short_error(exc)}")
+        return False
+
+
+def safe_edit_telegram(edit_fn, message_id, text: str) -> bool:
+    """editMessageText 호출을 감싼다. 실패·예외가 생겨도 전체 감시는 계속 진행한다."""
+    try:
+        result = edit_fn(message_id, text)
+    except Exception as exc:
+        print(f"[텔레그램] 상태 줄 갱신 실패(무시): {short_error(exc)}")
+        return False
+    if result is False:
+        print("[텔레그램] 상태 줄 갱신 실패(무시): editMessageText ok=false")
+        return False
+    return True
 
 
 def build_open_message(new_dates: list, detected_at: str,
                        page_status: str = STATUS_UNKNOWN, slot_times=None) -> str:
     """새로 열린 날짜 알림.
 
-    상단에 예약창(페이지) 열림/닫힘 상태를 적고, 링크를 세 가지로 병기한다.
-    딥링크(?startDate=)가 에러 화면을 띄울 때를 대비해 기본 상품 페이지와 모바일 홈을 함께
-    넣는다.
+    텔레그램 푸시 미리보기는 앞 1~2줄만 보이므로, 첫 줄에 가장 빠른 날짜·시간대(KST)를
+    넣고 둘째 줄에 그 날짜의 `?startDate=` 바로 예약 링크를 둔다. 셋째 줄이 예약창 상태
+    줄이고, 선발송 때는 임시 표기(⏳ 예약창 상태 확인 중...)를 넣었다가 플레이스 홈 확인
+    결과를 editMessageText로 바꿔 끼운다.
 
     slot_times: {날짜: ["HH:MM", ...]} — 그 날짜에 실제로 비어 있는 시간대(한국시간).
     날짜 줄을 `• 2026-12-17 (목) · 15:00`처럼 적어, 달력에서 어느 시간을 눌러야 하는지
@@ -726,16 +1041,29 @@ def build_open_message(new_dates: list, detected_at: str,
     """
     ordered = sorted(new_dates)
     times_by_day = slot_times or {}
-    status = page_status if page_status in STATUS_LABELS else STATUS_UNKNOWN
+    if page_status == STATUS_PENDING:
+        status_line = PENDING_LABEL
+    elif page_status in STATUS_LABELS:
+        status_line = STATUS_LABELS[page_status]
+    else:
+        status_line = STATUS_LABELS[STATUS_UNKNOWN]
     link_day = ordered[0] if ordered else None
-    lines = [f"🔔 대추밭백한의원 예약 가능 날짜가 새로 열렸습니다 ({len(ordered)}건)"]
-    lines.append(STATUS_LABELS[status])
+    if link_day:
+        lines = [
+            f"🔔 대추밭백한의원 예약 가능 날짜가 새로 열렸습니다 ({len(ordered)}건) · "
+            f"{date_times_label(link_day, times_by_day.get(link_day))}",
+            f"바로 예약: {date_link(link_day)}",
+            status_line,
+        ]
+    else:
+        lines = [
+            f"🔔 대추밭백한의원 예약 가능 날짜가 새로 열렸습니다 ({len(ordered)}건)",
+            status_line,
+        ]
     for day in ordered[:10]:
         lines.append(f"• {date_times_label(day, times_by_day.get(day))}")
     if len(ordered) > 10:
         lines.append(f"• 외 {len(ordered) - 10}건")
-    if link_day:
-        lines.append(f"바로 예약: {date_link(link_day)}")
     lines.append(f"기본 상품: {CALENDAR_URL}")
     lines.append(f"모바일 홈: {PLACE_MOBILE_HOME_URL}")
     lines.append(f"감지 시각: {detected_at}")
@@ -976,6 +1304,8 @@ def check_once(today: date, fetch=fetch_calendar, now: datetime = None) -> dict:
     validate_parse(parsed, start, end)
     parsed["window_start"] = start
     parsed["window_end"] = end
+    parsed["api_seconds"] = took
+    parsed["api_chars"] = len(body)
     return parsed
 
 
@@ -1031,10 +1361,11 @@ def new_dates_since(previous: dict, current: list) -> tuple:
     return sorted(fresh), sorted(rolled)
 
 
-def log_round_result(calls: list, round_index: int, stamp: float, status: str) -> None:
+def log_round_result(calls: list, round_index: int, stamp: float, status: str,
+                     api_seconds=None) -> None:
     """회차마다 '몇 초에 호출했고 결과가 어땠는지'를 모아 둔다(마지막 [요약]용)."""
     calls.append({"round": round_index, "at": stamp, "second": second_of_minute(stamp),
-                  "status": status})
+                  "status": status, "api_seconds": api_seconds})
 
 
 def print_run_summary(calls: list, slot_offset: int, aligned: bool) -> None:
@@ -1051,8 +1382,40 @@ def print_run_summary(calls: list, slot_offset: int, aligned: bool) -> None:
         f"차단/오류 {blocked}회 · 호출 초 {seconds}초"
     )
     print(f"[요약] 회차별 결과: {rounds}")
+    timings = [item["api_seconds"] for item in calls if item.get("api_seconds") is not None]
+    if timings:
+        timing_text = ", ".join(f"{value:.2f}초" for value in timings)
+        average = sum(timings) / len(timings)
+        print(f"[요약] API 응답 시간: {timing_text} (평균 {average:.2f}초)")
     if blocked:
         print("[차단/보류] 이번 실행은 차단·오류가 있어 상태를 확정하지 않았습니다.")
+
+
+def print_instrumentation(now_dt: datetime, today: date, slot_offset: int, aligned: bool,
+                         calls: list, available, page_status, test_notify: bool = False) -> None:
+    """분석용 계측 한 줄(추가 네트워크 요청 없음).
+
+    KST 시각대·요일, SLOT_OFFSET, page_status, 대상 날짜 D-day, API 응답 시간을 남긴다.
+    """
+    moment = as_kst(now_dt)
+    weekday = f"{WEEKDAY_KR[moment.weekday()]}요일"
+    band = f"{moment.hour:02d}시대"
+    slot = f"SLOT_OFFSET={slot_offset}초" if aligned else "SLOT_OFFSET 미지정"
+    status = page_status if page_status in STATUS_LABELS else (page_status or "기록 없음")
+    days = list(available or [])
+    if days:
+        day_text = ", ".join(d_day_label(day, today) for day in days[:5])
+        if len(days) > 5:
+            day_text += f" 외 {len(days) - 5}일"
+    else:
+        day_text = "없음"
+    timings = [item["api_seconds"] for item in calls if item.get("api_seconds") is not None]
+    api_text = ", ".join(f"{value:.2f}초" for value in timings) if timings else "없음"
+    mode = " · TEST_NOTIFY" if test_notify else ""
+    print(
+        f"[계측] 시각 {moment.strftime('%Y-%m-%d %H:%M:%S')} KST ({weekday} {band}) · "
+        f"{slot} · page_status={status} · 대상 날짜 {day_text} · API 응답 {api_text}{mode}"
+    )
 
 
 def is_block_reason(reason: str) -> bool:
@@ -1086,16 +1449,40 @@ def log_page_status(info: dict, previous=None) -> None:
     )
 
 
-def run_watch(state: dict, test_notify: bool, fetch=fetch_calendar,
+def _message_id_from_notify(result):
+    """notify 호출 결과에서 message_id를 꺼낸다(정수 또는 sendMessage 응답 dict)."""
+    if result is None or isinstance(result, bool):
+        return None
+    if isinstance(result, int):
+        return result
+    if isinstance(result, dict):
+        return _extract_message_id(result)
+    return None
+
+
+def run_watch(state: dict, test_notify: bool, fetch=None,
               notify=send_telegram, today=None, now=None, sleep=time.sleep,
               slot_offset: int = 0, align: bool = False,
-              wall_clock=time.time, page_status=fetch_booking_status) -> int:
+              wall_clock=time.time, page_status=fetch_booking_status,
+              edit=None, calendar_session=None) -> int:
     """감시 한 번(최대 HTTP_ROUNDS회 조회)을 수행하고 종료 코드를 돌려준다."""
     now = now or _seoul_now()
-    today = today or now.date()
+    now_dt = as_kst(now)
+    today = today or now_dt.date()
     start, end = watch_window(today)
     rounds = 1 if test_notify else HTTP_ROUNDS
     calls = []
+    session = calendar_session
+    owned_session = False
+    if fetch is None:
+        if session is None:
+            session = CalendarHttpSession.from_url(GRAPHQL_URL, timeout=HTTP_TIMEOUT_S)
+            owned_session = True
+        fetch = lambda s, e, sess=session: fetch_calendar(s, e, session=sess)
+    metrics = {
+        "available": list(state.get("available_dates") or []),
+        "page_status": state.get("page_status"),
+    }
 
     print(
         "[모드] 달력 API: 비로그인 GraphQL(hourlySchedule)로 날짜별 예약 가능 여부를 읽습니다 "
@@ -1133,25 +1520,28 @@ def run_watch(state: dict, test_notify: bool, fetch=fetch_calendar,
                 f"(호출 초 {second_of_minute(stamp):.2f}초 / {now_iso()})"
             )
             try:
-                parsed = check_once(today, fetch=fetch, now=now)
+                parsed = check_once(today, fetch=fetch, now=now_dt)
             except CalendarFetchError as exc:
                 last_error = f"{exc.reason}{' / ' + exc.detail if exc.detail else ''}"
                 log_round_result(calls, round_index, stamp, f"실패:{exc.reason}")
                 print(f"[실패] 달력 API 조회 실패: {last_error}")
                 if is_block_reason(last_error):
                     print(f"[차단/보류] {exc.reason} — 이번 회차에서 즉시 중단합니다.")
-                return finish(state, None, last_error, test_notify, notify, parsed=None)
+                return finish(state, None, last_error, test_notify, notify, parsed=None,
+                              metrics=metrics, now_dt=now_dt)
             except CalendarParseError as exc:
                 last_error = f"{exc.reason}{' / ' + exc.detail if exc.detail else ''}"
                 log_round_result(calls, round_index, stamp, f"실패:{exc.reason}")
                 print(f"[실패] 달력 응답을 해석할 수 없습니다: {last_error}")
                 if is_block_reason(last_error):
                     print(f"[차단/보류] {exc.reason} — 이번 회차에서 즉시 중단합니다.")
-                return finish(state, None, last_error, test_notify, notify, parsed=None)
+                return finish(state, None, last_error, test_notify, notify, parsed=None,
+                              metrics=metrics, now_dt=now_dt)
 
-            log_round_result(calls, round_index, stamp, "OK")
+            log_round_result(calls, round_index, stamp, "OK", parsed.get("api_seconds"))
             log_parse_summary(parsed)
             available = parsed["available"]
+            metrics["available"] = available
 
             fresh, rolled = new_dates_since(state, available)
             if rolled:
@@ -1166,18 +1556,34 @@ def run_watch(state: dict, test_notify: bool, fetch=fetch_calendar,
                 return 0
 
             if fresh:
-                # 알림 직전 1회만 예약창 상태를 확인한다. 실패·지연은 알림을 막지 않는다.
-                info = read_page_status_safely(page_status)
-                log_page_status(info, state.get("page_status"))
-                message = build_open_message(fresh, now_iso(), info["status"],
-                                             parsed.get("slot_times"))
+                # 핵심: 플레이스 홈 확인을 기다리지 않고 먼저 텔레그램으로 보낸다(선발송).
+                # 1차 메시지에는 날짜·시간대·바로 예약 링크가 상단에 있고, 상태 줄은
+                # 임시 표기(⏳)다. 이어서 플레이스 홈을 확인해 editMessageText로 상태 줄만
+                # 갱신한다. 조회 실패·지연은 상태를 '확인 불가'로 적고, 편집 실패는 감시를
+                # 막지 않는다.
                 times_by_day = parsed.get("slot_times") or {}
+                detected_at = now_iso()
+                message = build_open_message(fresh, detected_at, STATUS_PENDING,
+                                             parsed.get("slot_times"))
                 print(
                     f"[알림] 새로 열린 날짜 {len(fresh)}건: "
                     + ", ".join(date_times_label(day, times_by_day.get(day)) for day in fresh)
                 )
                 print(message)
-                notify(message)
+                send_result = notify(message)
+                message_id = _message_id_from_notify(send_result)
+
+                info = read_page_status_safely(page_status)
+                log_page_status(info, state.get("page_status"))
+                metrics["page_status"] = info["status"]
+                if message_id is not None:
+                    final_status_label = STATUS_LABELS.get(info["status"],
+                                                           STATUS_LABELS[STATUS_UNKNOWN])
+                    edited_message = message.replace(PENDING_LABEL, final_status_label, 1)
+                    safe_edit_telegram(edit or edit_telegram, message_id, edited_message)
+                else:
+                    print("[텔레그램] message_id를 받지 못해 상태 줄 자동 갱신을 건너뜁니다.")
+
                 # 이번에 본 상태를 함께 남긴다. 처음부터 열려 있던 경우 다음 회차에
                 # '예약창 열림 전환'으로 같은 상황을 또 알리지 않게 하기 위해서다.
                 save_watch_state({
@@ -1185,6 +1591,8 @@ def run_watch(state: dict, test_notify: bool, fetch=fetch_calendar,
                     "window_start": start.isoformat(),
                     "window_end": end.isoformat(),
                     "page_status": info["status"],
+                    "available_since": compute_available_since(state, available,
+                                                               kst_iso(now_dt)),
                     "updated_at": now_iso(),
                 })
                 return 0
@@ -1192,9 +1600,12 @@ def run_watch(state: dict, test_notify: bool, fetch=fetch_calendar,
             if available:
                 # 빈자리는 그대로인데 바깥 예약창이 닫혀 있다가 열리는 순간을 잡는다.
                 # 이때가 링크로 들어가 실제 예약을 할 수 있게 되는 시점이다.
+                # 바깥 창 상태를 실제로 조회한 뒤에야 전환을 판별할 수 있으므로
+                # 기존처럼 상태 조회 후 발송하는 흐름을 유지한다.
                 info = read_page_status_safely(page_status)
                 previous = state.get("page_status")
                 log_page_status(info, previous)
+                metrics["page_status"] = info["status"]
                 if info["status"] == STATUS_OPEN and previous != STATUS_OPEN:
                     message = build_window_open_message(
                         available, now_iso(), parsed.get("slot_times"), previous
@@ -1214,6 +1625,8 @@ def run_watch(state: dict, test_notify: bool, fetch=fetch_calendar,
                         "window_start": start.isoformat(),
                         "window_end": end.isoformat(),
                         "page_status": STATUS_OPEN,
+                        "available_since": compute_available_since(state, available,
+                                                                   kst_iso(now_dt)),
                         "updated_at": now_iso(),
                     })
                     return 0
@@ -1232,12 +1645,21 @@ def run_watch(state: dict, test_notify: bool, fetch=fetch_calendar,
             )
 
         # 모든 회차에서 새 날짜가 없었다 → 상태를 이번 결과로 갱신한다.
-        return finish(state, available, "새로 열린 날짜 없음", test_notify, notify, parsed=parsed)
+        return finish(state, available, "새로 열린 날짜 없음", test_notify, notify,
+                      parsed=parsed, metrics=metrics, now_dt=now_dt)
     finally:
         print_run_summary(calls, slot_offset, align)
+        if session is not None:
+            print(f"[연결] {session.stats_line()}")
+        print_instrumentation(now_dt, today, slot_offset, align, calls,
+                              metrics.get("available"), metrics.get("page_status"),
+                              test_notify=test_notify)
+        if owned_session and session is not None:
+            session.close()
 
 
-def finish(state: dict, available, reason: str, test_notify: bool, notify, parsed) -> int:
+def finish(state: dict, available, reason: str, test_notify: bool, notify, parsed,
+           metrics=None, now_dt=None) -> int:
     """판정 보류(available is None)면 상태를 그대로 두고, 아니면 저장한다."""
     if test_notify:
         print("[테스트] TEST_NOTIFY=true 실행이므로 상태 파일을 덮어쓰지 않습니다.")
@@ -1251,18 +1673,28 @@ def finish(state: dict, available, reason: str, test_notify: bool, notify, parse
         )
         return 0
 
+    now_dt = as_kst(now_dt or _seoul_now())
     page_status = state.get("page_status")
     if not available or page_status not in STATUS_LABELS:
         # 빈자리가 없으면 예약창 상태도 비운다(다음 빈자리에서 새로 판단).
         page_status = None
 
+    if not available:
+        # 취소표(빈자리)가 0건으로 마감됐다 → 최초 감지 시각부터 유지된 시간을 남긴다.
+        log_available_lifetime_end(state, now_dt)
+
+    available_since = compute_available_since(state, available, kst_iso(now_dt))
     save_watch_state({
         "available_dates": available,
         "window_start": parsed["window_start"].isoformat(),
         "window_end": parsed["window_end"].isoformat(),
         "page_status": page_status,
+        "available_since": available_since,
         "updated_at": now_iso(),
     })
+    if metrics is not None:
+        metrics["available"] = available
+        metrics["page_status"] = page_status
     print(f"[상태] {reason}")
     return 0
 
