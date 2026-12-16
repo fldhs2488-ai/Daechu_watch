@@ -839,10 +839,12 @@ class WatchTests(StateDirMixin, unittest.TestCase):
         self.assertIn(check.STATUS_LABELS[check.STATUS_OPEN], sent[0])
 
     def test_alert_carries_closed_status(self):
+        # 직전 기록이 open(열림 유지 중)일 때의 선발송 메시지는 확인 결과가 closed면
+        # editMessageText로 '🔴 예약창 닫힘'으로 갱신된다.
         start, end = check.watch_window(self.TODAY)
         body = body_for(start, end, bookable_days=["2027-01-14"])
-        code, sent = self.run_watch(body, {"available_dates": []},
-                                    page_status=check.STATUS_CLOSED)
+        state = {"available_dates": ["2026-12-20"], "page_status": check.STATUS_OPEN}
+        code, sent = self.run_watch(body, state, page_status=check.STATUS_CLOSED)
         self.assertEqual(code, 0)
         self.assertIn("🔴 예약창 닫힘", sent[0])
         self.assertIn("예약 버튼 없음", sent[0])
@@ -855,11 +857,12 @@ class WatchTests(StateDirMixin, unittest.TestCase):
         self.assertEqual(sent, [])
         self.assertEqual(self.probes, [])  # 평소 감시에서는 추가 조회를 하지 않는다
 
-    def test_probe_failure_still_sends_alert_as_unknown(self):
+    def test_open_kept_probe_failure_still_sends_alert_as_unknown(self):
+        # 직전 기록이 open이면 선발송하고, 확인 실패 시 상태 줄을 '확인 불가'로 편집한다.
         start, end = check.watch_window(self.TODAY)
         body = body_for(start, end, bookable_days=["2027-01-14"])
-        code, sent = self.run_watch(body, {"available_dates": []},
-                                    page_status_result="raise")
+        state = {"available_dates": ["2026-12-20"], "page_status": check.STATUS_OPEN}
+        code, sent = self.run_watch(body, state, page_status_result="raise")
         self.assertEqual(code, 0)
         self.assertEqual(len(sent), 1)
         self.assertIn("2027-01-14", sent[0])
@@ -869,7 +872,8 @@ class WatchTests(StateDirMixin, unittest.TestCase):
     def test_unknown_probe_status_does_not_leak_into_label(self):
         start, end = check.watch_window(self.TODAY)
         body = body_for(start, end, bookable_days=["2027-01-14"])
-        code, sent = self.run_watch(body, {"available_dates": []},
+        state = {"available_dates": ["2026-12-20"], "page_status": check.STATUS_OPEN}
+        code, sent = self.run_watch(body, state,
                                     page_status_result={"status": "weird"})
         self.assertEqual(len(sent), 1)
         self.assertIn(check.STATUS_LABELS[check.STATUS_UNKNOWN], sent[0])
@@ -1405,7 +1409,7 @@ class PreSendEditTests(StateDirMixin, unittest.TestCase):
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
             code = check.run_watch(
-                {"available_dates": []}, False,
+                {"available_dates": ["2026-12-20"], "page_status": check.STATUS_OPEN}, False,
                 fetch=lambda s, e: self.fresh_body(), notify=notify, edit=edit,
                 today=self.TODAY, now=self.NOW, sleep=lambda seconds: None,
                 page_status=probe,
@@ -1445,7 +1449,7 @@ class PreSendEditTests(StateDirMixin, unittest.TestCase):
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
             code = check.run_watch(
-                {"available_dates": []}, False,
+                {"available_dates": ["2026-12-20"], "page_status": check.STATUS_OPEN}, False,
                 fetch=lambda s, e: self.fresh_body(), notify=notify, edit=edit,
                 today=self.TODAY, now=self.NOW, sleep=lambda seconds: None,
                 page_status=probe,
@@ -1471,7 +1475,7 @@ class PreSendEditTests(StateDirMixin, unittest.TestCase):
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
             code = check.run_watch(
-                {"available_dates": []}, False,
+                {"available_dates": ["2026-12-20"], "page_status": check.STATUS_OPEN}, False,
                 fetch=lambda s, e: self.fresh_body(), notify=notify, edit=edit,
                 today=self.TODAY, now=self.NOW, sleep=lambda seconds: None,
                 page_status=lambda: {"status": check.STATUS_CLOSED, "reason": "테스트"},
@@ -1489,7 +1493,7 @@ class PreSendEditTests(StateDirMixin, unittest.TestCase):
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
             code = check.run_watch(
-                {"available_dates": []}, False,
+                {"available_dates": ["2026-12-20"], "page_status": check.STATUS_OPEN}, False,
                 fetch=lambda s, e: self.fresh_body(),
                 notify=lambda text: (sent.append(text), 88)[1],
                 edit=lambda message_id, text: False,
@@ -1513,7 +1517,7 @@ class PreSendEditTests(StateDirMixin, unittest.TestCase):
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
             code = check.run_watch(
-                {"available_dates": []}, False,
+                {"available_dates": ["2026-12-20"], "page_status": check.STATUS_OPEN}, False,
                 fetch=lambda s, e: self.fresh_body(), notify=lambda text: (sent.append(text), None)[1],
                 edit=lambda message_id, text: edits.append((message_id, text)) or True,
                 today=self.TODAY, now=self.NOW, sleep=lambda seconds: None,
@@ -1580,6 +1584,189 @@ class PreSendEditTests(StateDirMixin, unittest.TestCase):
         self.assertIn("2027-01-14 (목) · 15:00", lines[0])
         self.assertEqual(lines[1], f"바로 예약: {check.CALENDAR_URL}?startDate=2027-01-14")
         self.assertEqual(lines[2], check.PENDING_LABEL)
+
+
+# ---------------------------------------------------------------------------
+# 새 날짜(fresh_dates) 알림 규칙: 직전 page_status 기반
+# ---------------------------------------------------------------------------
+class FreshAlertStatusRuleTests(StateDirMixin, unittest.TestCase):
+    """직전 `page_status`가 open이면 선발송→edit, 아니면 조회 후 open일 때만 발송."""
+
+    TODAY = date(2026, 12, 15)
+    NOW = datetime(2026, 12, 15, 8, 0, 0)
+    FRESH = "2027-01-14"
+    OLD = "2026-12-20"
+    DAY = "2026-12-19"
+
+    def body(self, bookable=(FRESH,)):
+        start, end = check.watch_window(self.TODAY)
+        return body_for(start, end, bookable_days=list(bookable))
+
+    def state(self, page_status, available=()):
+        start, end = check.watch_window(self.TODAY)
+        payload = {
+            "available_dates": list(available),
+            "window_start": start.isoformat(),
+            "window_end": end.isoformat(),
+        }
+        if page_status is not None:
+            payload["page_status"] = page_status
+        return payload
+
+    def run_watch(self, body, state, probe_result):
+        events = []
+        sent = []
+        edits = []
+        probes = []
+        fetches = []
+
+        def notify(text):
+            events.append("send")
+            sent.append(text)
+            return 321
+
+        def probe():
+            events.append("probe")
+            probes.append(1)
+            if probe_result == "raise":
+                raise TimeoutError("timed out")
+            return {"status": probe_result, "reason": "테스트"}
+
+        def edit(message_id, text):
+            events.append("edit")
+            edits.append((message_id, text))
+            sent[0] = text
+            return True
+
+        def fetch(s, e):
+            fetches.append(1)
+            return body
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            code = check.run_watch(
+                state, False, fetch=fetch, notify=notify, edit=edit,
+                today=self.TODAY, now=self.NOW, sleep=lambda seconds: None,
+                page_status=probe,
+            )
+        return code, events, sent, edits, probes, fetches, buf.getvalue()
+
+    # ① 직전 open + 새 날짜 → 즉시 선발송 후 editMessageText
+    def test_case1_previous_open_presends_then_edits_status_line(self):
+        state = self.state(check.STATUS_OPEN, (self.OLD,))
+        code, events, sent, edits, probes, fetches, log = self.run_watch(
+            self.body((self.OLD, self.FRESH)), state, check.STATUS_OPEN
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(events, ["send", "probe", "edit"])
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(len(edits), 1)
+        self.assertEqual(edits[0][0], 321)
+        self.assertNotIn(check.PENDING_LABEL, sent[0])
+        self.assertIn(check.STATUS_LABELS[check.STATUS_OPEN], sent[0])
+        self.assertIn(self.FRESH, sent[0])
+        saved = self.read_state()
+        self.assertEqual(saved["available_dates"], [self.OLD, self.FRESH])
+        self.assertEqual(saved["page_status"], check.STATUS_OPEN)
+        self.assertEqual(len(probes), 1)  # 새 날짜 건당 상태 조회 1회
+        self.assertEqual(len(fetches), 1)  # 달력 API 1회(추가 요청 없음)
+
+    # ② 직전 closed + 새 날짜 + 현재 closed → 알림 생략 & 상태 저장
+    def test_case2_previous_closed_fresh_current_closed_skips_and_saves(self):
+        state = self.state(check.STATUS_CLOSED, ())
+        code, events, sent, edits, probes, fetches, log = self.run_watch(
+            self.body((self.FRESH,)), state, check.STATUS_CLOSED
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(events, ["probe"])  # 발신 없음, 먼저 조회만
+        self.assertEqual(sent, [])
+        self.assertEqual(edits, [])
+        self.assertEqual(len(probes), 1)
+        self.assertEqual(len(fetches), 1)
+        saved = self.read_state()
+        self.assertEqual(saved["available_dates"], [self.FRESH])
+        self.assertEqual(saved["page_status"], check.STATUS_CLOSED)
+        self.assertEqual(saved["available_since"], "2026-12-15T08:00:00+09:00")
+        self.assertIn("[알림] 생략", log)
+        self.assertIn("closed", log)
+
+        # 저장된 상태로 다음 실행: 빈자리 유지 중 예약창이 open으로 바뀌면 전환 알림.
+        code, events, sent, edits, probes, fetches, log = self.run_watch(
+            self.body((self.FRESH,)), check.load_watch_state(), check.STATUS_OPEN
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(events, ["probe", "send"])
+        self.assertEqual(len(sent), 1)
+        self.assertIn("🟢 예약창 열림 전환", sent[0])
+        self.assertEqual(edits, [])
+        self.assertEqual(self.read_state()["page_status"], check.STATUS_OPEN)
+
+    # ③ 직전 closed + 새 날짜 + 현재 unknown → 알림 생략 & 상태 저장
+    def test_case3_previous_closed_fresh_current_unknown_skips_and_saves(self):
+        state = self.state(check.STATUS_CLOSED, ())
+        code, events, sent, edits, probes, fetches, log = self.run_watch(
+            self.body((self.FRESH,)), state, check.STATUS_UNKNOWN
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(events, ["probe"])
+        self.assertEqual(sent, [])
+        self.assertEqual(edits, [])
+        saved = self.read_state()
+        self.assertEqual(saved["available_dates"], [self.FRESH])
+        self.assertEqual(saved["page_status"], check.STATUS_UNKNOWN)
+        self.assertIn("[알림] 생략", log)
+        self.assertIn("unknown", log)
+
+        # 조회 예외도 unknown으로 흡수해 알림을 보내지 않고 상태를 저장한다.
+        self.write_state(self.state(check.STATUS_CLOSED, ()))
+        code, events, sent, edits, probes, fetches, log = self.run_watch(
+            self.body((self.FRESH,)), self.state(check.STATUS_CLOSED, ()), "raise"
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(events, ["probe"])
+        self.assertEqual(sent, [])
+        self.assertEqual(self.read_state()["available_dates"], [self.FRESH])
+        self.assertEqual(self.read_state()["page_status"], check.STATUS_UNKNOWN)
+
+    # ④ 직전 closed + 새 날짜 + 현재 open → 조회 후 알림 발송
+    def test_case4_previous_closed_fresh_current_open_probes_then_sends(self):
+        state = self.state(check.STATUS_CLOSED, ())
+        code, events, sent, edits, probes, fetches, log = self.run_watch(
+            self.body((self.FRESH,)), state, check.STATUS_OPEN
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(events, ["probe", "send"])
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(edits, [])
+        self.assertIn("새로 열렸습니다", sent[0])
+        self.assertIn(check.STATUS_LABELS[check.STATUS_OPEN], sent[0])
+        self.assertNotIn(check.PENDING_LABEL, sent[0])
+        self.assertIn("• 2027-01-14 (목) · 10:00", sent[0])
+        self.assertIn(f"?startDate={self.FRESH}", sent[0])
+        saved = self.read_state()
+        self.assertEqual(saved["available_dates"], [self.FRESH])
+        self.assertEqual(saved["page_status"], check.STATUS_OPEN)
+        self.assertEqual(len(probes), 1)
+        self.assertEqual(len(fetches), 1)
+
+    # ⑤ 빈자리 유지 중 closed → open 전환 → 전환 알림 발송
+    def test_case5_existing_slots_closed_to_open_still_alerts(self):
+        state = self.state(check.STATUS_CLOSED, (self.DAY,))
+        code, events, sent, edits, probes, fetches, log = self.run_watch(
+            self.body((self.DAY,)), state, check.STATUS_OPEN
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(events, ["probe", "send"])
+        self.assertEqual(len(sent), 1)
+        self.assertIn("🟢 예약창 열림 전환", sent[0])
+        self.assertIn("닫힘 → 🟢 열림", sent[0])
+        self.assertIn(f"?startDate={self.DAY}", sent[0])
+        self.assertNotIn(check.PENDING_LABEL, sent[0])
+        self.assertEqual(edits, [])
+        self.assertEqual(len(probes), 1)
+        saved = self.read_state()
+        self.assertEqual(saved["available_dates"], [self.DAY])
+        self.assertEqual(saved["page_status"], check.STATUS_OPEN)
 
 
 # ---------------------------------------------------------------------------

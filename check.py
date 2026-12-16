@@ -21,10 +21,17 @@
 슬롯 잔여와 별개로 예약 페이지 자체가 닫혀 있으면(업체 마감·매진으로 인한 "운영하지 않는
 예약 페이지입니다") 사용자가 링크로 들어가도 예약할 수 없다. 그래서 예약창 상태를
 조회(타임아웃 4초)해 열림/닫힘/확인 불가를 판별하고, 알림 상단에 그 상태와 우회
-링크(기본 상품·모바일 홈)를 함께 적는다. 실패해도 알림 자체는 반드시 발송된다.
+링크(기본 상품·모바일 홈)를 함께 적는다. 직전 기록이 열림(open)일 때는 확인을 기다리지
+않고 먼저 선발송하고(실패해도 알림은 이미 나갔다), 열림이 아니었을 때는 확인 결과가
+열림일 때만 알림을 보낸다(닫힘·확인 불가는 알림 생략).
 
 이 조회는 아래 두 경우에만 한다.
-  · 새 날짜가 열려 알림을 보낼 때 1회
+  · 새 날짜가 열렸을 때 1회. 직전 저장된 `state.page_status`가 **열림(open)**이었으면
+    ('열림 유지 중') 플레이스 홈 확인을 기다리지 않고 먼저 텔레그램으로 선발송한 뒤
+    확인 결과를 editMessageText로 상태 줄에 갱신한다. 직전 기록이 열림이 아니었으면
+    (closed/unknown/기록 없음) 선발송하지 않고 먼저 확인해, 결과가 **열림일 때만** 알림을
+    보낸다. 닫힘·확인 불가면 텔레그램을 보내지 않고 로그만 남긴다(날짜와 상태는 저장해
+    이후 실제 열림 전환을 놓치지 않는다).
   · **달력 API에 빈자리가 남아 있는 회차**(`available` 1건 이상)마다 1회 — 빈자리는 그대로인데
     바깥 예약창이 닫혀 있다가 열리는 '전환'이 사용자가 실제로 예약할 수 있게 되는 순간이다.
     직전 기록(`state.page_status`)이 열림이 아니었는데 이번에 열림이면 '예약창 열림 전환'
@@ -90,19 +97,21 @@ GRAPHQL_URL = "https://m.booking.naver.com/graphql?opName=hourlySchedule"
 # ---------------------------------------------------------------------------
 # 달력 API는 '슬롯 잔여'를 알려주지만, 사용자가 링크로 들어갔을 때 보는 예약 페이지는
 # 별개로 닫혀 있을 수 있다("운영하지 않는 예약 페이지입니다" — 업체가 예약 페이지를 닫았거나
-# 매진으로 예약 서비스가 닫힌 경우). 그래서 새 날짜 알림을 보내기 직전에 1회만 조회해
-# 그 상태를 알림에 함께 적는다. 평소 감시 주기·호출량은 건드리지 않는다.
+# 매진으로 예약 서비스가 닫힌 경우). 그래서 새 날짜를 감지했을 때와 빈자리가 유지되는
+# 회차에 1회씩 조회해 그 상태를 알림 내용·발송 판단에 쓴다. 평소 감시 주기·호출량은 건드리지 않는다.
 #
 # 조회 대상은 플레이스 홈이다. 예약 상품 페이지는 예약이 닫혀 있어도 CSR 껍데기에
 # `__APOLLO_STATE__`를 실어 내려서 '열림'으로 오판했다(2026-12-15 오탐).
 BOOKING_STATUS_URL = PLACE_MOBILE_HOME_URL
-# 알림 직전 1회뿐이라 짧게 끊는다. 이 조회가 늦어도 알림 자체는 반드시 나가야 한다.
+# 판단 직전 1회뿐이라 짧게 끊는다. 직전 기록이 open일 때는 이 조회를 기다리지 않고
+# 먼저 선발송한다.
 BOOKING_STATUS_TIMEOUT_S = 4.0
 
 STATUS_OPEN = "open"
 STATUS_CLOSED = "closed"
 STATUS_UNKNOWN = "unknown"
-# 새 날짜 선발송 메시지에 먼저 넣는 임시 표기. 플레이스 홈 확인이 끝나면 editMessageText로 바꾼다.
+# 새 날짜 선발송 메시지(직전 예약창 open일 때만)에 먼저 넣는 임시 표기.
+# 플레이스 홈 확인이 끝나면 editMessageText로 바꾼다.
 STATUS_PENDING = "pending"
 PENDING_LABEL = "⏳ 예약창 상태 확인 중..."
 
@@ -1556,36 +1565,63 @@ def run_watch(state: dict, test_notify: bool, fetch=None,
                 return 0
 
             if fresh:
-                # 핵심: 플레이스 홈 확인을 기다리지 않고 먼저 텔레그램으로 보낸다(선발송).
-                # 1차 메시지에는 날짜·시간대·바로 예약 링크가 상단에 있고, 상태 줄은
-                # 임시 표기(⏳)다. 이어서 플레이스 홈을 확인해 editMessageText로 상태 줄만
-                # 갱신한다. 조회 실패·지연은 상태를 '확인 불가'로 적고, 편집 실패는 감시를
-                # 막지 않는다.
                 times_by_day = parsed.get("slot_times") or {}
                 detected_at = now_iso()
-                message = build_open_message(fresh, detected_at, STATUS_PENDING,
-                                             parsed.get("slot_times"))
-                print(
-                    f"[알림] 새로 열린 날짜 {len(fresh)}건: "
-                    + ", ".join(date_times_label(day, times_by_day.get(day)) for day in fresh)
+                previous = state.get("page_status")
+                fresh_summary = ", ".join(
+                    date_times_label(day, times_by_day.get(day)) for day in fresh
                 )
-                print(message)
-                send_result = notify(message)
-                message_id = _message_id_from_notify(send_result)
 
-                info = read_page_status_safely(page_status)
-                log_page_status(info, state.get("page_status"))
-                metrics["page_status"] = info["status"]
-                if message_id is not None:
-                    final_status_label = STATUS_LABELS.get(info["status"],
-                                                           STATUS_LABELS[STATUS_UNKNOWN])
-                    edited_message = message.replace(PENDING_LABEL, final_status_label, 1)
-                    safe_edit_telegram(edit or edit_telegram, message_id, edited_message)
+                if previous == STATUS_OPEN:
+                    # 직전 저장된 예약창이 '열림 유지 중' → 기존 선발송 흐름.
+                    # 플레이스 홈 확인을 기다리지 않고 먼저 텔레그램으로 보낸다(선발송).
+                    # 1차 메시지에는 날짜·시간대·바로 예약 링크가 상단에 있고, 상태 줄은
+                    # 임시 표기(⏳)다. 이어서 플레이스 홈을 확인해 editMessageText로 상태 줄만
+                    # 갱신한다. 조회 실패·지연은 상태를 '확인 불가'로 적고, 편집 실패는 감시를
+                    # 막지 않는다.
+                    message = build_open_message(fresh, detected_at, STATUS_PENDING,
+                                                 parsed.get("slot_times"))
+                    print(f"[알림] 새로 열린 날짜 {len(fresh)}건: {fresh_summary}")
+                    print("[예약창] 직전 기록이 open(열림 유지 중) → 선발송 후 상태 줄 갱신")
+                    print(message)
+                    send_result = notify(message)
+                    message_id = _message_id_from_notify(send_result)
+
+                    info = read_page_status_safely(page_status)
+                    log_page_status(info, previous)
+                    metrics["page_status"] = info["status"]
+                    if message_id is not None:
+                        final_status_label = STATUS_LABELS.get(
+                            info["status"], STATUS_LABELS[STATUS_UNKNOWN]
+                        )
+                        edited_message = message.replace(PENDING_LABEL,
+                                                         final_status_label, 1)
+                        safe_edit_telegram(edit or edit_telegram, message_id,
+                                           edited_message)
+                    else:
+                        print("[텔레그램] message_id를 받지 못해 상태 줄 자동 갱신을 건너뜁니다.")
                 else:
-                    print("[텔레그램] message_id를 받지 못해 상태 줄 자동 갱신을 건너뜁니다.")
+                    # 직전 기록이 열림이 아니었다(closed/unknown/기록 없음) → 먼저 확인한다.
+                    # 실제 예약창이 열림일 때만 알리고, 닫힘·확인 불가면 알림을 보내지 않는다.
+                    info = read_page_status_safely(page_status)
+                    log_page_status(info, previous)
+                    metrics["page_status"] = info["status"]
+                    if info["status"] == STATUS_OPEN:
+                        message = build_open_message(fresh, detected_at, STATUS_OPEN,
+                                                     parsed.get("slot_times"))
+                        print(f"[알림] 새로 열린 날짜 {len(fresh)}건: {fresh_summary}")
+                        print("[예약창] 조회 결과 open 확인 → 알림 발송")
+                        print(message)
+                        notify(message)
+                    else:
+                        print(
+                            f"[알림] 생략 — 새로 열린 날짜 {len(fresh)}건이지만 예약창 상태가 "
+                            f"{info['status']}라 텔레그램 알림을 보내지 않습니다: {fresh_summary}"
+                        )
 
-                # 이번에 본 상태를 함께 남긴다. 처음부터 열려 있던 경우 다음 회차에
-                # '예약창 열림 전환'으로 같은 상황을 또 알리지 않게 하기 위해서다.
+                # 이번에 본 상태를 함께 남긴다(알림 생략 시에도 저장). 처음부터 열려 있거나
+                # 닫혀 있던 경우 다음 회차에 같은 상황을 또 알리지 않게 하고, 닫힘으로 저장해
+                # 두면 이후 실제로 open으로 바뀔 때 '예약창 열림 전환'이 정상 동작한다.
                 save_watch_state({
                     "available_dates": available,
                     "window_start": start.isoformat(),
